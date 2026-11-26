@@ -153,3 +153,9 @@ strip = true
 # PTY tests under tarpaulin coverage runs.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin)'] }
+
+# Vendored vt100-ctt with DECAWM (CSI ?7l / ?7h) support — upstream 0.17.1 ignores
+# mode 7 and always wraps, which garbles TUIs that draw full-width rows with
+# autowrap off (agy). See vendor/vt100-ctt/src/screen.rs "agent-yes patch".
+[patch.crates-io]
+vt100-ctt = { path = "vendor/vt100-ctt" }

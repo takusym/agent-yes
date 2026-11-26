@@ -229,6 +229,27 @@ mod tests {
     }
 
     #[test]
+    fn autowrap_off_overwrites_last_column_instead_of_wrapping() {
+        // agy draws full-width rows with DECAWM reset (CSI ?7l). A row longer
+        // than the screen must stay on its own line, the excess overwriting
+        // the last column, so the next row lands where the CLI expects.
+        let mut vt = VTermProxy::new(5, 10);
+        vt.process(b"\x1b[?7l0123456789XYZ\x1b[?7h\r\nnext");
+        let rows: Vec<String> = vt.contents().lines().map(str::to_string).collect();
+        assert_eq!(rows[0], "012345678Z");
+        assert_eq!(rows[1], "next");
+    }
+
+    #[test]
+    fn autowrap_on_still_wraps() {
+        let mut vt = VTermProxy::new(5, 10);
+        // Soft-wrapped: contents() joins the wrapped rows back into one line.
+        vt.process(b"0123456789XY");
+        let rows: Vec<String> = vt.contents().lines().map(str::to_string).collect();
+        assert_eq!(rows[0], "0123456789XY");
+    }
+
+    #[test]
     fn test_cursor_overwrite() {
         let mut vt = VTermProxy::new(24, 80);
         // Write "AAAA", move cursor back, overwrite with "BB"
