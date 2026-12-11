@@ -134,6 +134,12 @@ import { isWebrtcSpec } from "./webrtcLink.ts";
 import { withIpcLock } from "./ipcLock.ts";
 import { isWithin, resolveWorkDir } from "./workDir.ts";
 import {
+  buildSendReceipt,
+  humanReceiptLine,
+  readRecipientQuota,
+  type DeliveryStatus,
+} from "./quotaState.ts";
+import {
   bodyHash,
   classifyComposer,
   BOXED_COMPOSER_CLIS,
@@ -6014,6 +6020,12 @@ async function cmdSend(rest: string[]): Promise<number> {
       description:
         "Skip the 'tailed recently' safety check and the wait-while-user-typing backoff (also: AGENT_YES_FORCE_SEND=1)",
     })
+    .option("json", {
+      type: "boolean",
+      default: false,
+      description:
+        "Print one machine-readable receipt line on stdout instead of the status line: {message_id,to_pid,status:accepted|queued_local|not_received|unconfirmed,recipient_quota:limited|not_limited|unknown,…}",
+    })
     .option("no-wait", {
       type: "boolean",
       default: false,
@@ -6127,6 +6139,18 @@ async function cmdSend(rest: string[]): Promise<number> {
   }
 
   const fifoPath = record.fifo_file;
+  const jsonReceipt = Boolean(argv.json);
+  // `--json` swaps the legacy stdout status line for one receipt line (opt-in, so
+  // existing callers that parse the legacy line are untouched). The quota half is
+  // read from what the RECIPIENT published, and only for a message it accepted.
+  const emitJsonReceipt = async (messageId: string | null, status: DeliveryStatus) => {
+    if (!jsonReceipt) return;
+    const quota =
+      status === "accepted" ? await readRecipientQuota(record.pid) : { state: "unknown" as const };
+    process.stdout.write(
+      JSON.stringify(buildSendReceipt({ messageId, pid: record.pid, status }, quota)) + "\n",
+    );
+  };
   // Both shapes of "there is nobody to deliver to" exit with the same
   // distinguishable status, before we read stdin or take the input lock — a
   // send that cannot land should not first consume the caller's piped body.
@@ -6134,12 +6158,14 @@ async function cmdSend(rest: string[]): Promise<number> {
     process.stderr.write(
       `ay send: pid ${record.pid}: no fifo_file recorded — this agent didn't register a stdin FIFO (an older agent, or one not started with --stdpush), so there is no channel to deliver on. If it is still running, restarting it (ay restart ${record.pid}) registers one; if the row is stale, ay stop ${record.pid} retires it.\n`,
     );
+    await emitJsonReceipt(null, "not_received");
     return SEND_EXIT_UNREACHABLE;
   }
   if (await confirmStdinUnreachable(record, UNREACHABLE_CONFIRM_SEND_MS)) {
     process.stderr.write(
       `ay send: pid ${record.pid} (${record.cli}) is UNREACHABLE — its stdin FIFO ${fifoPath} takes no writer, so nothing was sent. The process is alive but nothing is reading its input (its wrapper died, or the pid was recycled). See why: ps -p ${record.pid} -o comm= — if that is not ${record.cli}, the pid was recycled and this row is stale. Retire it with: ay stop ${record.pid} (registry only, sends no signal). Do NOT use ay restart: it writes the shutdown command to this same FIFO and fails the same way.\n`,
     );
+    await emitJsonReceipt(null, "not_received");
     return SEND_EXIT_UNREACHABLE;
   }
 
@@ -6359,7 +6385,11 @@ async function cmdSend(rest: string[]): Promise<number> {
           if (duplicateOf) return;
         }
         const park = async () => {
-          if (dedupeKey) await noteRecentSend(record.pid, dedupeKey, body, "queued");
+          if (dedupeKey)
+            await noteRecentSend(record.pid, dedupeKey, body, "queued", Date.now(), {
+              id: nonce ?? null,
+              status: "queued_local",
+            });
           await enqueuePending({
             queuedAt: Date.now(),
             pid: record.pid,
@@ -6421,7 +6451,11 @@ async function cmdSend(rest: string[]): Promise<number> {
           screen: lastScreen,
           submission: receipt.submission,
         } = await deliverBody(record, fifoPath, fullBody, trailing, identity, canConfirm));
-        if (dedupeKey) await noteRecentSend(record.pid, dedupeKey, body, "sent");
+        if (dedupeKey)
+          await noteRecentSend(record.pid, dedupeKey, body, "sent", Date.now(), {
+            id: nonce ?? null,
+            status: receipt.submission === "queued" || confirmed ? "accepted" : "unconfirmed",
+          });
       },
       (why) =>
         process.stderr.write(
@@ -6441,14 +6475,19 @@ async function cmdSend(rest: string[]): Promise<number> {
     process.stderr.write(
       `ay send: pid ${record.pid} (${record.cli}) became UNREACHABLE mid-send — its stdin FIFO ${fifoPath} stopped taking a writer (${code}). The message may be partly delivered. Retire the row with: ay stop ${record.pid} (registry only, sends no signal); ay restart writes to this same FIFO and would fail the same way.\n`,
     );
+    await emitJsonReceipt(nonce ?? null, "unconfirmed");
     return SEND_EXIT_UNREACHABLE;
   }
   if (duplicateOf) {
     const dup = duplicateOf as RecentSend;
     const ago = Math.max(0, Math.round((Date.now() - dup.at) / 1000));
-    process.stdout.write(
-      `DUPLICATE (not resent) to pid ${record.pid} (${record.cli}): ${truncate(body + trailing, 80)}\n`,
-    );
+    // The retry answers with the FIRST send's id and status — never a new one.
+    const dupStatus = (dup.status as DeliveryStatus | undefined) ?? "unconfirmed";
+    if (jsonReceipt) await emitJsonReceipt(dup.id ?? nonce ?? null, dupStatus);
+    else
+      process.stdout.write(
+        `DUPLICATE (not resent) to pid ${record.pid} (${record.cli}): ${truncate(body + trailing, 80)}\n`,
+      );
     process.stderr.write(
       queuedReceipt(
         "duplicate",
@@ -6459,9 +6498,11 @@ async function cmdSend(rest: string[]): Promise<number> {
   }
   if (parked) {
     const drainer = await ensureSendDrainer(record.pid);
-    process.stdout.write(
-      `QUEUED to pid ${record.pid} (${record.cli}): ${truncate(body + trailing, 80)}\n`,
-    );
+    if (jsonReceipt) await emitJsonReceipt(nonce ?? null, "queued_local");
+    else
+      process.stdout.write(
+        `QUEUED to pid ${record.pid} (${record.cli}): ${truncate(body + trailing, 80)}\n`,
+      );
     process.stderr.write(
       queuedReceipt("parked", parkReason!) +
         (drainer
@@ -6489,9 +6530,24 @@ async function cmdSend(rest: string[]): Promise<number> {
       : confirmed
         ? "sent"
         : "NOT SUBMITTED (NOT confirmed: our message remains in input or destination evidence is unavailable)";
-  process.stdout.write(
-    `${status} to pid ${record.pid} (${record.cli}): ${truncate(payload, 80)}\n`,
-  );
+  const finalStatus: DeliveryStatus =
+    submission === "queued" || confirmed ? "accepted" : "unconfirmed";
+  if (jsonReceipt) await emitJsonReceipt(nonce ?? null, finalStatus);
+  else
+    process.stdout.write(
+      `${status} to pid ${record.pid} (${record.cli}): ${truncate(payload, 80)}\n`,
+    );
+  // Quota is the recipient's own published fact (ts/quotaState.ts); a stale, missing
+  // or unreadable one says nothing, and neither does an unconfirmed send.
+  if (finalStatus === "accepted") {
+    const line = humanReceiptLine(
+      buildSendReceipt(
+        { messageId: nonce ?? null, pid: record.pid, status: finalStatus },
+        await readRecipientQuota(record.pid),
+      ),
+    );
+    if (line) process.stderr.write(`ay send: ${line}\n`);
+  }
   if (submission === "queued")
     process.stderr.write(queuedReceipt("cli-queued", `${record.cli} is busy`) + "\n");
 
