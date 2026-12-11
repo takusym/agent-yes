@@ -26,6 +26,7 @@ import { sendEnter, sendMessage } from "./core/messaging.ts";
 import {
   AUTO_RETRY_GIVE_UP_MS,
   AUTO_RETRY_MIN_IDLE_MS,
+  AUTO_RETRY_REASONS,
   AUTO_RETRY_REASON_FALLBACK,
   autoRetryBackoffMs,
   buildAutoRetryMessage,
@@ -33,6 +34,7 @@ import {
   formatDurationSecs,
   shouldFireRetry,
 } from "./autoRetry.ts";
+import { clearQuotaStateSync, trackQuota, type QuotaTracker } from "./quotaState.ts";
 import { CTRL_END, scrollBottomIdleMs, shouldScrollBottom } from "./scrollBottom.ts";
 import { recordInbox } from "./messageLog.ts";
 import {
@@ -962,6 +964,9 @@ export default async function agentYes({
   // is the latest rendered screen captured by the stdout pipeline below — the
   // heartbeat timer reads it (its own xtermProxy.tail() is empty for EOL CLIs).
   let retryStreak = 0;
+  // Recipient-side quota fact published for `ay send` receipts (ts/quotaState.ts).
+  let quotaTracker: QuotaTracker = { limited: null, wroteAt: 0 };
+  process.once("exit", () => clearQuotaStateSync(process.pid));
   let retryStartedAt: number | null = null;
   let retryNextAt: number | null = null;
   let autoRetryScreen = "";
@@ -1429,6 +1434,14 @@ export default async function agentYes({
             if (conf.autoRetry?.length) {
               const errVisible = conf.autoRetry.some((rx: RegExp) => rx.test(rendered));
               const readyVisible = conf.ready?.some((rx: RegExp) => rx.test(rendered)) ?? false;
+              // Publish the quota fact for senders (ts/quotaState.ts): limited only when
+              // the banner is the usage-cap class, healthy only after we saw it clear.
+              quotaTracker = await trackQuota(
+                process.pid,
+                quotaTracker,
+                errVisible && classifyAutoRetryReason(rendered) === AUTO_RETRY_REASONS[3],
+                rendered,
+              );
               if (errVisible && readyVisible) {
                 // Remember WHY (paraphrased — see classifyAutoRetryReason) so
                 // the typed message can explain itself. Refresh on every match:

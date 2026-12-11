@@ -391,6 +391,10 @@ export interface RecentSend {
   sender: string;
   hash: string;
   outcome: "sent" | "queued";
+  /** The original message id (nonce) and the receipt status it earned, so a deduped
+   *  retry can echo the FIRST send's receipt instead of inventing a new one. */
+  id?: string | null;
+  status?: string;
 }
 
 export function recentSendsPath(pid: number): string {
@@ -450,9 +454,18 @@ export async function noteRecentSend(
   body: string,
   outcome: RecentSend["outcome"],
   now = Date.now(),
+  receipt?: { id: string | null; status: string },
 ): Promise<void> {
   const kept = (await readRecent(pid)).filter((r) => now - r.at <= DUPLICATE_WINDOW_MS);
-  kept.push({ at: now, sender, hash: bodyHash(body), outcome });
+  // A later write for the same body (the park → "queued" entry is followed by the
+  // drainer's) replaces nothing: findRecentDuplicate takes the newest hit.
+  kept.push({
+    at: now,
+    sender,
+    hash: bodyHash(body),
+    outcome,
+    ...(receipt ? { id: receipt.id, status: receipt.status } : {}),
+  });
   const file = recentSendsPath(pid);
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
