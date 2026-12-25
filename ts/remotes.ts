@@ -3,7 +3,6 @@ import { mkdir, open, readFile, rename, rm } from "fs/promises";
 import { homedir } from "os";
 import path from "path";
 import { lock } from "proper-lockfile";
-import yaml from "yaml";
 import { hasJoinSecret, isWebrtcSpec, parseWebrtcLink, toWebrtcUrl } from "./webrtcLink.ts";
 
 function remotesPath(): string {
@@ -42,8 +41,10 @@ export async function readRemotes(): Promise<Map<string, RemoteConfig>> {
   return parseRemotes(raw);
 }
 
-function parseRemotes(raw: string): Map<string, RemoteConfig> {
-  const doc = yaml.parse(raw) ?? {};
+async function parseRemotes(raw: string): Promise<Map<string, RemoteConfig>> {
+  // Loaded on use: every `ay` command imports this module, most without remotes.
+  const { parse } = await import("yaml");
+  const doc = parse(raw) ?? {};
   const remotes = doc.remotes ?? {};
   const map = new Map<string, RemoteConfig>();
   for (const [alias, cfg] of Object.entries(remotes)) {
@@ -60,11 +61,13 @@ function parseRemotes(raw: string): Map<string, RemoteConfig> {
 async function writeRemotes(remotes: Map<string, RemoteConfig>): Promise<void> {
   const doc: Record<string, any> = {};
   for (const [k, v] of remotes) doc[k] = v;
+  const { stringify } = await import("yaml");
+  const text = stringify({ remotes: doc });
   const file = remotesPath();
   const tmp = `${file}.${randomUUID()}.tmp`;
   const handle = await open(tmp, "wx", 0o600);
   try {
-    await handle.writeFile(yaml.stringify({ remotes: doc }));
+    await handle.writeFile(text);
     await handle.sync();
   } catch (error) {
     await handle.close();

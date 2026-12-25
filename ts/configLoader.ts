@@ -5,7 +5,6 @@
 import { readFile, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { parse as parseYaml } from "yaml";
 import { logger } from "./logger.ts";
 import type { AgentYesConfig } from "./index.ts";
 import { normalizeAgentYesConfig } from "./configShared.ts";
@@ -43,7 +42,7 @@ async function parseConfigFile(filepath: string): Promise<Partial<AgentYesConfig
       break;
     case ".yml":
     case ".yaml":
-      parsed = parseYaml(content) ?? {};
+      parsed = (await import("yaml")).parse(content) ?? {};
       break;
     default:
       throw new Error(`Unsupported config file extension: ${ext}`);
