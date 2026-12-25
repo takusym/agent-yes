@@ -212,6 +212,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 
+      # The compiled dependencies of each target, and the `cross` binary, for
+      # pull requests only. What is published is always compiled from scratch:
+      # the runs that build it (every workflow_dispatch) only look whether main
+      # has a cache of these dependencies, and one dispatched on main (the beta
+      # of each merge) saves its own when there is none. A pull request saves
+      # nothing: eight targets for each would push main's out of the quota.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rs
+          key: ${{ matrix.target }}
+          lookup-only: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+
       - name: Install cross (for cross-compilation)
         if: matrix.cross
         run: cargo install cross --git https://github.com/cross-rs/cross
@@ -247,13 +261,19 @@ jobs:
             ghcr.io/rust-cross/cargo-zigbuild:latest \
             bash -c "rustup target add ${{ matrix.target }} && cargo zigbuild --release --target ${{ matrix.target }} --bin agent-yes --bin ayrs"
 
+      # The container ran as root; the signing below and the cache's own clean-up
+      # and save, after the job, write there.
+      - name: Take rs/target back from the container
+        if: matrix.zig
+        run: sudo chown -R "$(id -u):$(id -g)" rs/target
+
       # zig's Mach-O linker ad-hoc signs arm64 output (macOS will not run an
       # unsigned arm64 binary) but leaves x86_64 output unsigned. Intel Macs
       # run unsigned binaries, yet the launcher (ts/rustBinary.ts
       # hasValidMacSignature) checks `codesign --verify` and discarded the
       # unsigned runner on every start, falling back to TypeScript. Sign it
       # ad hoc, as the arm64 linker does, with rcodesign (Linux, no Apple
-      # account needed). Docker left rs/target owned by root.
+      # account needed).
       # Not RCODESIGN_*: rcodesign reads those names as its own settings.
       - name: Ad-hoc sign darwin binaries (rcodesign)
         if: matrix.adhoc-sign
@@ -266,7 +286,6 @@ jobs:
             "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F${SIGNER_VERSION}/${name}.tar.gz"
           echo "${SIGNER_SHA256}  $RUNNER_TEMP/rcodesign.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/rcodesign.tar.gz" -C "$RUNNER_TEMP"
-          sudo chown -R "$(id -u):$(id -g)" rs/target
           for bin in agent-yes ayrs; do
             "$RUNNER_TEMP/$name/rcodesign" sign "rs/target/${{ matrix.target }}/release/$bin"
           done

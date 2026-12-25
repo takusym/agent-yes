@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -21,17 +21,22 @@ afterAll(() => rmSync(home, { recursive: true, force: true }));
 
 const probe = `
 const mod = await import(process.argv.at(-1));
-const loaded = Object.keys(require.cache).filter((k) => /[\\\\/]bun-pty[\\\\/]/.test(k));
-console.log("PROBE " + JSON.stringify({ loaded, clis: mod.SUPPORTED_CLIS ?? null }));
+const loadedFrom = (pkg) =>
+  Object.keys(require.cache).filter((k) => k.replaceAll("\\\\", "/").includes("/node_modules/" + pkg + "/"));
+const loaded = loadedFrom("bun-pty");
+console.log("PROBE " + JSON.stringify({ loaded, yaml: loadedFrom("yaml"), clis: mod.SUPPORTED_CLIS ?? null }));
 process.exit(0);
 `;
 
-function bunPtyFilesAfterImporting(rel: string): { loaded: string[]; clis: string[] | null } {
+function bunPtyFilesAfterImporting(
+  rel: string,
+  cwd = home,
+): { loaded: string[]; yaml: string[]; clis: string[] | null } {
   const url = pathToFileURL(path.resolve(import.meta.dirname, rel)).href;
   const r = spawnSync("bun", ["-e", probe, url], {
     encoding: "utf8",
     timeout: 60_000,
-    cwd: home,
+    cwd,
     // A home of its own: agent-yes.config.ts creates ~/.agent-yes.
     env: { ...process.env, HOME: home, USERPROFILE: home, AGENT_YES_NO_UPDATE: "1" },
   });
@@ -57,5 +62,34 @@ describe.skipIf(bun.status !== 0)("which modules load bun-pty", () => {
     const { clis } = bunPtyFilesAfterImporting("./SUPPORTED_CLIS.ts");
     expect(clis).toContain("claude");
     expect(clis).toContain("codex");
+  });
+
+  // Loading the yaml package costs a launch more than most of what follows.
+  it.each(["./subcommands.ts", "./configLoader.ts", "./configShared.ts", "./remotes.ts"])(
+    "%s loads the yaml package only to read a YAML file",
+    (rel) => {
+      expect(bunPtyFilesAfterImporting(rel).yaml).toEqual([]);
+    },
+  );
+
+  it("./SUPPORTED_CLIS.ts names the CLIs a user's YAML or JSON config adds", () => {
+    const project = mkdtempSync(path.join(home, "project-"));
+    writeFileSync(
+      path.join(project, ".agent-yes.config.yaml"),
+      "clis:\n  fromyaml:\n    binary: fromyaml\n",
+    );
+    const { clis, yaml } = bunPtyFilesAfterImporting("./SUPPORTED_CLIS.ts", project);
+    expect(clis).toEqual(expect.arrayContaining(["claude", "fromyaml"]));
+    // The control: the probe sees the yaml package where it is loaded.
+    expect(yaml).not.toEqual([]);
+
+    const other = mkdtempSync(path.join(home, "project-"));
+    writeFileSync(
+      path.join(other, ".agent-yes.config.json"),
+      JSON.stringify({ clis: { fromjson: { binary: "fromjson" } } }),
+    );
+    expect(bunPtyFilesAfterImporting("./SUPPORTED_CLIS.ts", other).clis).toEqual(
+      expect.arrayContaining(["claude", "fromjson"]),
+    );
   });
 });

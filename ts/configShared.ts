@@ -1,7 +1,7 @@
+import { createHash } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse as parseYaml } from "yaml";
 import type { AgentCliConfig, AgentYesConfig } from "./index.ts";
 
 export type RegexSource =
@@ -170,12 +170,42 @@ export async function findSharedCliDefaultsPath(
   throw new Error("Unable to locate default.config.yaml from current package path");
 }
 
+/** What `bun run build` makes of default.config.yaml (ts/buildDefaultConfig.ts). */
+export const PRECOMPILED_DEFAULTS = "dist/default.config.json";
+
+export type PrecompiledDefaults = {
+  /** `sourceDigest` of the YAML that `config` was parsed from. */
+  source: string;
+  config: unknown;
+};
+
+export function sourceDigest(yamlText: string): string {
+  return createHash("sha256").update(yamlText).digest("hex");
+}
+
+/**
+ * The parsed default.config.yaml. Parsing it is most of what a launch through
+ * JavaScript waits for, so the build leaves the same data as JSON. That file is
+ * only used while it carries the digest of the YAML beside it: a source checkout
+ * without a build, a stale one, or an edited YAML is parsed as before.
+ */
+async function parseSharedDefaults(filepath: string): Promise<unknown> {
+  const content = await readFile(filepath, "utf8");
+  try {
+    const json = path.join(path.dirname(filepath), PRECOMPILED_DEFAULTS);
+    const built = JSON.parse(await readFile(json, "utf8")) as PrecompiledDefaults;
+    if (built.source === sourceDigest(content)) return built.config;
+  } catch {
+    // Not built, or not readable: the YAML has everything.
+  }
+  return (await import("yaml")).parse(content);
+}
+
 export async function loadSharedCliDefaults(
   fromUrl: string = import.meta.url,
 ): Promise<Record<string, AgentCliConfig>> {
   const filepath = await findSharedCliDefaultsPath(fromUrl);
-  const content = await readFile(filepath, "utf8");
-  const parsed = parseYaml(content);
+  const parsed = await parseSharedDefaults(filepath);
 
   if (!parsed || typeof parsed !== "object") {
     throw new Error(`Invalid shared CLI defaults file: ${filepath}`);

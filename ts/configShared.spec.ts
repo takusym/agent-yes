@@ -1,8 +1,10 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
+import { precompileDefaults } from "./buildDefaultConfig.ts";
 import {
   anyMatchFresh,
   compileRegexSource,
@@ -17,6 +19,8 @@ import {
   matchesWorkingScreen,
   normalizeAgentYesConfig,
   normalizeCliConfig,
+  PRECOMPILED_DEFAULTS,
+  sourceDigest,
 } from "./configShared.ts";
 
 describe("configShared", () => {
@@ -284,6 +288,42 @@ describe("configShared", () => {
     await expect(
       loadSharedCliDefaults(pathToFileURL(path.join(tempDir, "entry.js")).href),
     ).rejects.toThrow("Invalid shared CLI defaults file");
+  });
+
+  it("precompiles default.config.yaml without changing it", async () => {
+    const yamlText = await readFile(await findSharedCliDefaultsPath(import.meta.url), "utf8");
+    const built = JSON.parse(precompileDefaults(yamlText));
+    const parsed = parseYaml(yamlText);
+    expect(built.source).toBe(sourceDigest(yamlText));
+    expect(built.config).toStrictEqual(parsed);
+    // Key order decides which pattern is tried first and how the CLIs are listed.
+    expect(JSON.stringify(built.config)).toBe(JSON.stringify(parsed));
+    // The same YAML gives the same bytes, so a release build stays reproducible.
+    expect(precompileDefaults(yamlText)).toBe(precompileDefaults(yamlText));
+  });
+
+  it("reads the precompiled defaults only while they match the YAML", async () => {
+    const root = path.join(os.tmpdir(), `agent-yes-config-shared-${Date.now()}-precompiled`);
+    tempRoots.push(root);
+    await mkdir(path.join(root, "dist"), { recursive: true });
+    const yamlText = "clis:\n  alpha:\n    ready:\n      - ^from yaml$\n";
+    const json = path.join(root, PRECOMPILED_DEFAULTS);
+    const ready = async () =>
+      (await loadSharedCliDefaults(pathToFileURL(path.join(root, "dist", "cli.js")).href)).alpha
+        ?.ready;
+    await writeFile(path.join(root, "default.config.yaml"), yamlText);
+
+    // Not built yet, as in a source checkout.
+    expect(await ready()).toEqual([/^from yaml$/]);
+    // Different from the YAML on purpose, to see which of the two is read.
+    const config = { clis: { alpha: { ready: ["^from json$"] } } };
+    await writeFile(json, JSON.stringify({ source: sourceDigest(yamlText), config }));
+    expect(await ready()).toEqual([/^from json$/]);
+    // The YAML was edited after the build.
+    await writeFile(json, JSON.stringify({ source: sourceDigest("clis: {}\n"), config }));
+    expect(await ready()).toEqual([/^from yaml$/]);
+    await writeFile(json, "{");
+    expect(await ready()).toEqual([/^from yaml$/]);
   });
 
   it("recognizes valid and invalid regex source shapes", () => {
