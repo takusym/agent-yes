@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -42,5 +42,18 @@ describe("touchInputActivity", () => {
     expect(newestInputAt(9_000, 5_000)).toBe(9_000);
     expect(newestInputAt(1_000, 5_000)).toBe(5_000);
     expect(newestInputAt(null, null)).toBeNull();
+  });
+
+  // The runner truncates the marker and then writes it. A reader that lands in
+  // between must not conclude "not typing", or `ay send` pastes into the user's line.
+  it("reads an empty .stdin marker as a keystroke at its mtime", async () => {
+    const marker = path.join(home, "activity", "3333.stdin");
+    await mkdir(path.dirname(marker), { recursive: true });
+    await writeFile(marker, "");
+    expect(await isUserTyping(3333)).toBe(true);
+    // Left behind empty by a crash: old, so nobody is typing.
+    const old = new Date(Date.now() - 60_000);
+    await utimes(marker, old, old);
+    expect(await isUserTyping(3333)).toBe(false);
   });
 });

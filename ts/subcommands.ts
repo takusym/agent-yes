@@ -6906,8 +6906,12 @@ export function stdinActivityPath(pid: number): string {
 // null if never/at rest. A missing or unparseable marker just means "not
 // typing" — this is a best-effort liveness hint, never a hard signal.
 export async function lastStdinAt(pid: number): Promise<number | null> {
-  const raw = await readFile(stdinActivityPath(pid), "utf-8").catch(() => null);
+  const marker = stdinActivityPath(pid);
+  const raw = await readFile(marker, "utf-8").catch(() => null);
   if (raw === null) return null;
+  // The runner truncates the marker and then writes it, so a read in between sees
+  // an empty file: a keystroke right now, not "not typing". Its mtime says when.
+  if (!raw.trim()) return (await stat(marker).catch(() => null))?.mtimeMs ?? null;
   const ms = Number(raw.trim());
   return Number.isFinite(ms) && ms > 0 ? ms : null;
 }
