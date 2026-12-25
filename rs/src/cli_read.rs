@@ -1009,6 +1009,39 @@ struct LiveStateInfo {
     pending_req: Option<crate::stream::types::PendingRequest>,
 }
 
+/// Upper bound on the threads `ay ls` renders screens with, like
+/// `LS_META_THREADS` in serve/api.rs.
+const LS_RENDER_THREADS: usize = 8;
+
+/// Fewer records than this are not worth a thread.
+const LS_RENDER_MIN_PARALLEL: usize = 4;
+
+/// `f` of every record, in order. Each one replays log tails through the
+/// terminal emulator, so a fleet-sized list is spread over a few threads.
+fn map_records<'a, T: Send>(
+    records: &[&'a EnrichedRecord],
+    f: impl Fn(&'a EnrichedRecord) -> T + Sync,
+) -> Vec<T> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(LS_RENDER_THREADS);
+    if records.len() < LS_RENDER_MIN_PARALLEL || threads < 2 {
+        return records.iter().map(|r| f(r)).collect();
+    }
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = records
+            .chunks(records.len().div_ceil(threads))
+            .map(|part| s.spawn(move || part.iter().map(|r| f(r)).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            // A panic stays a panic: a silently missing row reads as a dead agent.
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 fn derive_live_state(rec: &EnrichedRecord) -> LiveStateInfo {
     let alive = rec.record.status != "exited" && is_process_alive(rec.record.pid);
     if !alive {
@@ -1523,11 +1556,12 @@ pub fn run_ls(args: &[String]) -> CliOutcome {
 
     if json_out {
         let mut out_arr = Vec::with_capacity(records.len());
-        for r in &records {
-            let live = derive_live_state(r);
+        let selected: Vec<&EnrichedRecord> = records.iter().collect();
+        let states = map_records(&selected, derive_live_state);
+        for (r, live) in selected.into_iter().zip(&states) {
             out_arr.push(build_ls_json_row(
                 r,
-                &live,
+                live,
                 last_active_map.get(&r.record.pid).copied(),
                 now,
             ));
@@ -1576,9 +1610,22 @@ pub fn run_ls(args: &[String]) -> CliOutcome {
     let mut w_cost = 4usize;
     let mut w_cwd = 3usize;
 
-    for f in &forest {
-        let r = f.record;
+    let listed: Vec<&EnrichedRecord> = forest.iter().map(|f| f.record).collect();
+    let states = map_records(&listed, |r| {
         let live = derive_live_state(r);
+        let tasks = if live.state != "stopped" {
+            r.record
+                .log_file
+                .as_deref()
+                .and_then(|lf| render_tail_lines(lf, TASKS_TAIL_BYTES, 0))
+                .and_then(|lines| parse_task_counts(&lines))
+        } else {
+            None
+        };
+        (live, tasks)
+    });
+    for (f, (live, tasks)) in forest.iter().zip(states) {
+        let r = f.record;
         let alive = live.state != "stopped";
         let last_active = last_active_map
             .get(&r.record.pid)
@@ -1600,13 +1647,7 @@ pub fn run_ls(args: &[String]) -> CliOutcome {
         w_cost = w_cost.max(cost_str.len());
         w_cwd = w_cwd.max(cwd_str.chars().count());
 
-        let (tasks, badges, git, typing) = if alive {
-            let tasks = r
-                .record
-                .log_file
-                .as_deref()
-                .and_then(|lf| render_tail_lines(lf, TASKS_TAIL_BYTES, 0))
-                .and_then(|lines| parse_task_counts(&lines));
+        let (badges, git, typing) = if alive {
             let mut badges = live
                 .screen_lines
                 .as_deref()
@@ -1617,9 +1658,9 @@ pub fn run_ls(args: &[String]) -> CliOutcome {
                 badges.push(TYPING_BADGE.to_string());
             }
             let git = git_status_once(&r.workdir, &mut git_root_cache, &mut git_info_cache);
-            (tasks, badges, git, typing)
+            (badges, git, typing)
         } else {
-            (None, Vec::new(), None, false)
+            (Vec::new(), None, false)
         };
         let _ = typing;
 
@@ -3401,6 +3442,39 @@ mod tests {
             Some(v) => std::env::set_var("AGENT_YES_HOME", v),
             None => std::env::remove_var("AGENT_YES_HOME"),
         }
+    }
+
+    #[test]
+    fn map_records_keeps_the_order_and_every_row() {
+        for n in [0, 1, 3, 4, 9, 30] {
+            let records: Vec<_> = (0..n)
+                .map(|i| sample_record(1111 + i, "claude", "/repo/alpha", None, None, "active"))
+                .collect();
+            let refs: Vec<&EnrichedRecord> = records.iter().collect();
+            let pids = map_records(&refs, |r| r.record.pid);
+            assert_eq!(pids, (0..n).map(|i| 1111 + i).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn map_records_spreads_a_long_list_and_passes_a_panic_on() {
+        let records: Vec<_> = (0..16)
+            .map(|i| sample_record(1111 + i, "claude", "/repo/alpha", None, None, "active"))
+            .collect();
+        let refs: Vec<&EnrichedRecord> = records.iter().collect();
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) > 1 {
+            let threads: HashSet<_> = map_records(&refs, |_| std::thread::current().id())
+                .into_iter()
+                .collect();
+            assert!((2..=LS_RENDER_THREADS).contains(&threads.len()));
+        }
+        // Not a list with rows missing.
+        let result = std::panic::catch_unwind(|| {
+            map_records(&refs, |r| {
+                assert_ne!(r.record.pid, 1115, "expected by the test")
+            })
+        });
+        assert!(result.is_err());
     }
 
     #[test]

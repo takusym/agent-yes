@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -79,6 +79,53 @@ describe("workspace log archives", () => {
       await utimes(recent, 0, 0);
       expect((await compactWorkspaceLogs(cwd)).files).toBe(1);
       expect(gunzipSync(await readFile(`${recent}.gz`)).toString()).toBe("recent");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("orphan sweep finishes a killed archive and keeps the session's own render", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "ay-log-"));
+    try {
+      const dir = path.join(cwd, ".agent-yes");
+      // The wrapper rendered its log and still runs (it restarted its agent).
+      const base = createSessionLogBase(dir, process.pid);
+      const raw = `${base}.raw.log`;
+      await writeFile(raw, "complete replay");
+      await utimes(raw, 0, 0);
+      expect((await compactWorkspaceLogs(cwd)).files).toBe(0); // no render yet: live
+      await writeFile(`${base}.log`, "final frame");
+      expect((await compactWorkspaceLogs(cwd)).files).toBe(1);
+      expect(await readFile(`${base}.log`, "utf8")).toBe("final frame");
+      expect(gunzipSync(await readFile(`${raw}.gz`)).toString()).toBe("complete replay");
+      await expect(stat(raw)).rejects.toThrow();
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("orphan sweep removes only abandoned temp files", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "ay-log-"));
+    try {
+      const dir = path.join(cwd, ".agent-yes");
+      await mkdir(dir);
+      const now = Date.now();
+      const file = async (name: string, ageMs: number) => {
+        await writeFile(path.join(dir, name), "partial");
+        await utimes(path.join(dir, name), new Date(now - ageMs), new Date(now - ageMs));
+      };
+      await file("1111.raw.log.gz.99999999.tmp", 120_000);
+      await file("1111.log.99999999.tmp", 120_000);
+      await file(`2222.raw.log.gz.${process.pid}.tmp`, 7_200_000); // reused pid
+      await file("3333.raw.log.gz.99999999.tmp", 1_000);
+      await file(`4444.raw.log.gz.${process.pid}.tmp`, 120_000);
+      await file("notes.99999999.tmp", 7_200_000);
+      await compactWorkspaceLogs(cwd, now);
+      expect((await readdir(dir)).sort()).toEqual([
+        "3333.raw.log.gz.99999999.tmp",
+        `4444.raw.log.gz.${process.pid}.tmp`,
+        "notes.99999999.tmp",
+      ]);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

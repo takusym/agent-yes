@@ -776,6 +776,17 @@ pub struct RegistryLock {
     dir: PathBuf,
 }
 
+impl RegistryLock {
+    /// Restamp the lock dir so a holder that works for longer than
+    /// `LOCK_STALE_MS` is not taken for a crashed one. Best effort: where a
+    /// directory cannot be opened (Windows) the lock ages as before.
+    pub fn refresh(&self) {
+        if let Ok(dir) = fs::File::open(&self.dir) {
+            let _ = dir.set_modified(SystemTime::now());
+        }
+    }
+}
+
 impl Drop for RegistryLock {
     fn drop(&mut self) {
         let _ = fs::remove_dir(&self.dir);
@@ -1591,6 +1602,17 @@ mod tests {
             lock_is_stale(&lock_dir),
             "backdated lock should read as stale"
         );
+        // A holder that restamps it is at work, not crashed.
+        let held = RegistryLock {
+            dir: lock_dir.clone(),
+        };
+        held.refresh();
+        assert!(!lock_is_stale(&lock_dir), "refreshed lock reads as held");
+        std::mem::forget(held);
+        // SAFETY: as above.
+        unsafe {
+            libc::utimes(c.as_ptr(), times.as_ptr());
+        }
         assert!(
             acquire_lock(&path).is_some(),
             "stale lock must be taken over"
