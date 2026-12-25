@@ -1,8 +1,8 @@
 [package]
 name = "agent-yes"
-version = "1.306.1"
+version = "1.349.0"
 edition = "2021"
-description = "Automated interaction wrapper for AI coding assistants"
+description = "A meta-harness for driving and coordinating agent harnesses"
 authors = ["snomiao"]
 license = "MIT"
 readme = "README.md"
@@ -26,6 +26,7 @@ name = "ay-spawn-hidden"
 path = "src/bin/ay-spawn-hidden.rs"
 
 [dependencies]
+form_urlencoded = "1"
 # Async runtime
 tokio = { version = "1", features = ["full", "signal"] }
 futures = "0.3"
@@ -60,6 +61,10 @@ thiserror = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+flate2 = "1"
+
+# Sandboxed WebAssembly interpreter for precompiled stream adapters
+wasmi = "2"
 
 # Terminal handling
 crossterm = "0.27"
@@ -97,6 +102,7 @@ rand = "0.8"
 # UUID for agent identification
 uuid = { version = "1", features = ["v4"] }
 webrtc = "0.17.2"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 hkdf = "0.13.0"
 sha2 = "0.11.0"
@@ -127,6 +133,11 @@ windows-sys = { version = "0.59", features = [
   # serve::host_stats: GlobalMemoryStatusEx/MEMORYSTATUSEX (host memory) and
   # GetTickCount64 (host uptime) for GET /api/host.
   "Win32_System_SystemInformation",
+  # Parent pids (ToolHelp snapshots) in the Windows tests of detached agent
+  # spawns. A normal feature rather than a dev-dependency one, so `cargo test
+  # --release` reuses the release build instead of rebuilding the dependency
+  # graph with a different windows-sys feature set.
+  "Win32_System_Diagnostics_ToolHelp",
 ] }
 
 [features]
@@ -134,9 +145,11 @@ default = []
 swarm = ["libp2p", "urlencoding"]
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
+wat = "1"
 
 [profile.release]
 opt-level = 3
@@ -153,3 +166,4 @@ strip = true
 # PTY tests under tarpaulin coverage runs.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin)'] }
+unsafe_op_in_unsafe_fn = "deny"

@@ -7,9 +7,13 @@ import {
   claimPending,
   classifyComposer,
   composerBoxed,
+  composerFingerprintRows,
+  composerPromptRow,
+  isKnownComposerHint,
   ownEnvelopeNonce,
   DUPLICATE_WINDOW_MS,
   enqueuePending,
+  dedupeLaneKey,
   findRecentDuplicate,
   listPending,
   noteRecentSend,
@@ -32,7 +36,34 @@ async function classify(frame: string, cols = 60, cli?: string) {
 
 const box = (inner: string) => `history\r\n${RULE}\r\n❯ ${inner}\x1b[0m\r\n${RULE}\r\n${FOOTER}`;
 
+it("does not revive a prompt from scrollback after the viewport is cleared", async () => {
+  const term = new Terminal({ cols: 60, rows: 8, allowProposedApi: true });
+  const frame = box("") + "\r\n".repeat(8) + "\x1b[2J\x1b[H";
+  await new Promise<void>((resolve) => term.write(frame, resolve));
+  expect(term.buffer.active.baseY).toBeGreaterThan(0);
+  expect(rowsFromXterm(term as never, 40, "viewport")).toEqual([]);
+  term.dispose();
+});
+
 describe("ownEnvelopeNonce", () => {
+  it("recognizes XML envelopes only with their matching end id and closing tag", () => {
+    for (const tag of ["ay-msg", "ay-remote-msg"]) {
+      const rows = [
+        `› <${tag}-deadbeef from="alice" reply='ay send 1111 "..."'>`,
+        "  body",
+        `  </${tag}-deadbeef>`,
+        "",
+        "  ? for shortcuts",
+      ];
+      expect(ownEnvelopeNonce(rows, "codex")).toBe("deadbeef");
+      expect(
+        ownEnvelopeNonce(
+          rows.map((t) => t.replace(`</${tag}-deadbeef>`, `</${tag}-00000000>`)),
+          "codex",
+        ),
+      ).toBeNull();
+    }
+  });
   const head =
     '› <ay-msg 1a2b3c4d from claude alice@box:/repo/alpha:main#1111 — reply: ay send 1111 "...">';
   const lines = Array.from({ length: 20 }, (_, i) => `  - note ${i}`);
@@ -228,6 +259,21 @@ describe("agy's ASCII `>` prompt", () => {
     const notice = " \x1b[90mAuto mode: edits & safe commands auto-approved\x1b[0m";
     expect(await classify(agyBox(notice), 60, "agy")).toEqual({ kind: "empty", ghost: true });
   });
+  it("reads agy's mode hint as ghost text when the screen has no colour (TERM=dumb)", async () => {
+    const hint = " Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+    expect(await classify(agyBox(hint), 100, "agy")).toEqual({ kind: "empty", ghost: true });
+  });
+  it("still reads a draft that merely contains the hint text as a draft", async () => {
+    const typed = " Auto mode: edits & safe commands auto-approved (shift+tab to cycle) please";
+    expect((await classify(agyBox(typed), 120, "agy")).kind).toBe("draft");
+  });
+  it("only applies a CLI's known hints to that CLI", () => {
+    const hint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+    expect(isKnownComposerHint(hint, "agy")).toBe(true);
+    expect(isKnownComposerHint(hint, "claude")).toBe(false);
+    expect(isKnownComposerHint(hint)).toBe(false);
+    expect(isKnownComposerHint("", "agy")).toBe(false);
+  });
   it("reads typed text in agy's box as a draft", async () => {
     expect(await classify(agyBox(" hi"), 60, "agy")).toEqual({ kind: "draft", chars: 2 });
   });
@@ -257,6 +303,20 @@ describe("agy's ASCII `>` prompt", () => {
   it("does not take a past agy turn for the box when the box is off screen", () => {
     // A partial redraw left only the transcript, the task list and the footer.
     expect(composerBoxed([...turn, "", ...TASKS.filter((t) => t !== RULE)], "agy")).toBe(false);
+  });
+
+  it("ignores a focused agy subagent row below the composer box", () => {
+    const focused = [
+      RULE,
+      ">",
+      RULE,
+      "> ● Agent(self: Worker) running",
+      "  ● [12:00:00] task",
+      RULE,
+      "? for shortcuts",
+    ];
+    expect(composerPromptRow(focused, "agy")).toBe(1);
+    expect(composerBoxed(focused, "agy")).toBe(true);
   });
 });
 
@@ -289,6 +349,19 @@ describe("pending queue", () => {
     const names = await listPending(4242);
     expect(names).toHaveLength(2);
     expect((await readPending(4242, names[0]!))?.fullBody).toBe("first");
+  });
+
+  it("keeps send order for messages parked in the same millisecond", async () => {
+    const bodies = ["b1", "b2", "b3", "b4", "b5", "b6"];
+    for (const b of bodies) await enqueuePending(msg(5000, b));
+    const names = await listPending(4242);
+    const got = await Promise.all(names.map(async (n) => (await readPending(4242, n))?.fullBody));
+    expect(got).toEqual(bodies);
+    // A claimed head does not let a later message jump ahead of the rest.
+    await claimPending(4242, names[0]!);
+    await enqueuePending(msg(5000, "b7"));
+    const after = await listPending(4242);
+    expect((await readPending(4242, after.at(-1)!))?.fullBody).toBe("b7");
   });
 
   it("claims a message exactly once", async () => {
@@ -342,6 +415,22 @@ describe("duplicate suppression at the sink", () => {
     expect(await findRecentDuplicate(4242, lane, "report v2", T + 1_000)).toBeNull();
     expect(await findRecentDuplicate(4343, lane, "report", T + 1_000)).toBeNull();
     expect(await findRecentDuplicate(4242, lane, "report", T + DUPLICATE_WINDOW_MS + 1)).toBeNull();
+  });
+
+  it("scopes a reply's duplicate check to the nonce it answers", async () => {
+    const from = { agent_id: "alice-1", pid: 1111 };
+    const laneA = dedupeLaneKey(from, "aaaa0001")!;
+    const laneB = dedupeLaneKey(from, "bbbb0002")!;
+    expect(laneA).not.toBe(laneB);
+    expect(dedupeLaneKey(from)).toBe(lane);
+    expect(dedupeLaneKey(null, "aaaa0001")).toBeNull();
+    // "done" answering nonce A, then "done" answering nonce B inside the window.
+    await noteRecentSend(4242, laneA, "done", "sent", T);
+    expect(await findRecentDuplicate(4242, laneB, "done", T + 1_000)).toBeNull();
+    // A retry of the same reply nonce is still dropped.
+    expect(await findRecentDuplicate(4242, laneA, "done", T + 1_000)).toMatchObject({
+      outcome: "sent",
+    });
   });
 
   it("a person at a shell (no agent) is never deduped", () => {
@@ -407,5 +496,163 @@ describe("composerBoxed", () => {
     expect(composerBoxed([RULE, "❯ first line", "  second line", "  third", RULE, FOOTER])).toBe(
       true,
     );
+  });
+});
+
+describe("composerFingerprintRows", () => {
+  const pad = Array.from({ length: 12 }, () => "");
+  it("stops an unboxed (Codex) draft at the blank row above it", () => {
+    const texts = ["stream A", "", "› head", "  body", "› quoted", ...pad, "  ? for shortcuts"];
+    const rows = composerFingerprintRows(texts, "codex");
+    expect(rows[0]).toBe("› head");
+    expect(rows).not.toContain("stream A");
+  });
+  it("covers a tall unboxed draft up to its first line", () => {
+    const body = Array.from({ length: 10 }, (_, i) => `  line ${i}`);
+    const texts = ["old", "", "› head", ...body, "› quoted", ...pad];
+    expect(composerFingerprintRows(texts, "codex")[0]).toBe("› head");
+  });
+  it("uses every row when no prompt is on screen", () => {
+    expect(composerFingerprintRows(["a", "b"], "codex")).toEqual(["a", "b"]);
+  });
+  it("climbs over blank rows into an earlier ›-led draft paragraph", () => {
+    const texts = [
+      "• finished turn output",
+      "",
+      "› first paragraph",
+      "  more first",
+      "",
+      "› second paragraph",
+      "  more second",
+      ...pad,
+      "  ? for shortcuts",
+    ];
+    const rows = composerFingerprintRows(texts, "codex");
+    expect(rows[0]).toBe("› first paragraph");
+    expect(rows).not.toContain("• finished turn output");
+  });
+  it("does not climb past turn output into an older prompt", () => {
+    const texts = ["› old prompt", "", "• reply", "", "› draft", ...pad];
+    expect(composerFingerprintRows(texts, "codex")[0]).toBe("› draft");
+  });
+  it("covers unprefixed middle paragraphs up to the draft's first line", () => {
+    const texts = [
+      "• finished turn output",
+      "",
+      "› first",
+      "",
+      "plain middle paragraph",
+      "",
+      "› quoted",
+      ...pad,
+      "  ? for shortcuts",
+    ];
+    const rows = composerFingerprintRows(texts, "codex");
+    expect(rows[0]).toBe("› first");
+    expect(rows).toContain("plain middle paragraph");
+    expect(rows).not.toContain("• finished turn output");
+  });
+  it("leaves unprefixed output with no draft prompt above it out", () => {
+    const texts = ["stream A", "", "more stream", "", "› draft", ...pad];
+    expect(composerFingerprintRows(texts, "codex")[0]).toBe("› draft");
+  });
+  it("keeps an indented bulleted draft paragraph and the opening paragraph above it", () => {
+    const texts = [
+      "• finished turn output",
+      "",
+      "› opening paragraph",
+      "",
+      "  • bulleted draft item",
+      "",
+      "› continuation",
+      ...pad,
+      "  ? for shortcuts",
+    ];
+    const rows = composerFingerprintRows(texts, "codex");
+    expect(rows[0]).toBe("› opening paragraph");
+    expect(rows).not.toContain("• finished turn output");
+  });
+  it("climbs over a bare rule line inside a draft to its opening paragraph", () => {
+    const texts = [
+      "• finished turn output",
+      "",
+      "› opening paragraph",
+      "  ───",
+      "› continuation",
+      ...pad,
+      "  ? for shortcuts",
+    ];
+    const rows = composerFingerprintRows(texts, "codex");
+    expect(rows[0]).toBe("› opening paragraph");
+    expect(rows).not.toContain("• finished turn output");
+  });
+  it("leaves streaming status above a short unboxed draft near the bottom out", () => {
+    const texts = [
+      ...Array.from({ length: 30 }, () => ""),
+      "• Working (3s • esc to interrupt)",
+      "",
+      "› short draft",
+      "",
+      "  gpt-x default · ~/repo",
+      "  ? for shortcuts",
+    ];
+    const rows = composerFingerprintRows(texts, "codex");
+    expect(rows[0]).toBe("› short draft");
+    expect(rows).not.toContain("• Working (3s • esc to interrupt)");
+  });
+  it("keeps an earlier paragraph whose indented line quotes footer-like text", () => {
+    const texts = [
+      "• finished turn output",
+      "",
+      "› first paragraph",
+      "  ? for shortcuts (quoted in the draft)",
+      "",
+      "› continuation",
+      ...pad,
+      "  ? for shortcuts",
+    ];
+    const rows = composerFingerprintRows(texts, "codex");
+    expect(rows[0]).toBe("› first paragraph");
+    expect(rows).not.toContain("• finished turn output");
+  });
+  it("still stops at a paragraph that is purely footer chrome", () => {
+    const texts = ["› old", "", "? for shortcuts", "", "› draft", ...pad];
+    expect(composerFingerprintRows(texts, "codex")[0]).toBe("› draft");
+  });
+  it("keeps a labelled indented rule line inside the draft fingerprint", () => {
+    const texts = [
+      "• finished turn output",
+      "",
+      "› opening",
+      "  ─── section",
+      "  › continuation",
+      ...pad,
+      "  ? for shortcuts",
+    ];
+    const rows = composerFingerprintRows(texts, "codex");
+    expect(rows.slice(0, 3)).toEqual(["› opening", "  ─── section", "  › continuation"]);
+    expect(rows).not.toContain("• finished turn output");
+  });
+  it("still stops at an unindented full-width rule", () => {
+    const texts = ["› old", "─".repeat(40), "› draft", ...pad];
+    expect(composerFingerprintRows(texts, "codex")[0]).toBe("› draft");
+  });
+  it("keeps the opening paragraph when an indented footer-like paragraph sits inside a short draft", () => {
+    const texts = [
+      ...Array.from({ length: 12 }, () => ""),
+      "• streaming status",
+      "",
+      "› opening",
+      "",
+      "  ? for shortcuts",
+      "",
+      "  › continuation",
+      "",
+      "  gpt-x default · ~/repo",
+      "  ? for shortcuts",
+    ];
+    const rows = composerFingerprintRows(texts, "codex");
+    expect(rows).toContain("› opening");
+    expect(rows).toContain("  › continuation");
   });
 });

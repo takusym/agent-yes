@@ -50,14 +50,14 @@ and remote goes. There are two shapes:
             │ UI / control only (ay serve)
 ```
 
-|                                | A. Remote the whole loop (agent-yes today)                                               | B. Local loop, remote tools (dsh sandbox plugin, Agent Sandbox SDK)                |
-| ------------------------------ | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Works with closed CLIs         | **Yes**: claude / codex / copilot run unmodified in the pod                              | **No**: needs a harness whose tool layer is pluggable (dsh, ADK, own loop)         |
-| Model credentials              | In the pod (mitigate: Vertex/Bedrock identity, or a credential-injecting egress gateway) | **Never in the sandbox**                                                           |
-| Control API reachable by agent | Yes, unless split UIDs / no listening port ([kubernetes.md](./kubernetes.md#security))   | No: the loop is on another host, so the CVE class below is structurally impossible |
-| Survives client disconnect     | Yes (the loop lives with the workspace)                                                  | Loop host must stay up; the sandbox can be suspended between tool calls            |
-| Idle cost                      | Pod idles while waiting on the model / human                                             | Sandbox can be released between tool calls; only the loop stays                    |
-| Latency per tool call          | Local                                                                                    | A network round-trip per tool call                                                 |
+|                                | A. Remote the whole loop (agent-yes today)                                                                                                                                                    | B. Local loop, remote tools (dsh sandbox plugin, Agent Sandbox SDK)                                                                                                                  |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Works with closed CLIs         | **Yes**: claude / codex / copilot run unmodified in the pod                                                                                                                                   | **No**: needs a harness whose tool layer is pluggable (dsh, ADK, own loop)                                                                                                           |
+| Model credentials              | In the pod (mitigate: Vertex/Bedrock identity, or a credential-injecting egress gateway)                                                                                                      | **Never in the sandbox**                                                                                                                                                             |
+| Control API reachable by agent | Yes, via shared localhost when the sidecar listens, even with separate UIDs — **authenticated reachability** (token-gated), not network isolation ([kubernetes.md](./kubernetes.md#security)) | Not over localhost, and unreachable over the network **provided** control-plane binding and `NetworkPolicy` / egress isolation block the remote sandbox from dialing the control API |
+| Survives client disconnect     | Yes (the loop lives with the workspace)                                                                                                                                                       | Loop host must stay up; the sandbox can be suspended between tool calls                                                                                                              |
+| Idle cost                      | Pod idles while waiting on the model / human                                                                                                                                                  | Sandbox can be released between tool calls; only the loop stays                                                                                                                      |
+| Latency per tool call          | Local                                                                                                                                                                                         | A network round-trip per tool call                                                                                                                                                   |
 
 **For agent-yes:**
 
@@ -66,7 +66,11 @@ and remote goes. There are two shapes:
   tool layer. So the whole wrapper + CLI goes into the pod
   ([kubernetes.md](./kubernetes.md)).
 - **Borrow B's main benefit inside A: keep credentials out of the pod.**
-  - Use keyless cloud identity (Vertex / Bedrock).
+  - Use keyless cloud identity (Vertex / Bedrock). This removes long-lived API keys,
+    but it is not remote-tool credential isolation: if the sandbox can reach the cloud
+    metadata endpoint, an auto-approved shell still receives temporary cloud authority.
+    Scope the workload identity narrowly (model invocation only), or proxy model calls
+    from outside the sandbox.
   - Or use an egress gateway that injects the model API key at the proxy, like AX's
     `Gateway` CRD. The pod then holds nothing worth stealing.
 - **Shape B becomes possible for harnesses that support it.** If dsh is added as a
@@ -131,7 +135,8 @@ farms. Two ideas are worth borrowing:
 - **Isolation per spawn**: `isolation: container | gvisor | microvm` on
   `/api/spawn`, which becomes a k8s `runtimeClassName` (runc / gvisor / kata).
 - **Bind lifetime to the work, reclaim idle**: the same idea as Agent Substrate.
-  agent-yes's `idle` / `needs_input` detection is the trigger.
+  agent-yes's UI-derived `idle` / `needs_input` states can flag idle candidates,
+  subject to an explicit quiescence and reconnect contract before reclaiming.
 
 ## Sources
 

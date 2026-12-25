@@ -28,7 +28,46 @@ import {
 
 const SIG_DEFAULT = "s.agent-yes.com"; // signaling host (override in the hash with @host)
 const SUB = "ay-signal-1";
+const HOSTED_ICE_WAIT_MS = 1500; // max wait for hosted TURN creds at offer time
+
+// Hosted TURN (./turn.js) is loaded lazily and fully guarded: a missing module,
+// a hanging status fetch or any throw resolves to [] within `ms`, so the
+// anonymous ICE path never depends on it.
+function optionalHostedIce(ms) {
+  let timer;
+  const cap = new Promise((resolve) => {
+    timer = setTimeout(() => resolve([]), ms);
+  });
+  const hosted = import("./turn.js")
+    .then((m) => m.hostedIceServers())
+    .then((servers) => (Array.isArray(servers) ? servers : []))
+    .catch(() => []);
+  return Promise.race([hosted, cap]).finally(() => clearTimeout(timer));
+}
 export { SIG_DEFAULT };
+
+// The agent-yes release this page was built from (index.html's AY_VERSION), or
+// "" when the page does not know it (served raw by `ay serve`, the /r/ viewer).
+export function pageVersion() {
+  const v = globalThis.AY_VERSION;
+  return typeof v === "string" && /^\d+\.\d+\.\d+[0-9A-Za-z.+-]*$/.test(v) ? v : "";
+}
+
+// The room hello. `web: true`: a web page is deployed with the signaling
+// Worker, so the room's minimum agent-yes version does not apply to it
+// (lab/ui/cf/roomRouting.ts); `ver` says which release it was built from.
+export function clientHello(authToken, ver = pageVersion()) {
+  const hello = { type: "hello", role: "client", v: 2, token: authToken, multi: true, web: true };
+  if (ver) hello.ver = ver;
+  return hello;
+}
+
+// One roster entry as the room sends it ({peer, name, ver?}); ver "" when unknown.
+const rosterEntry = (h) => ({
+  peer: h.peer,
+  name: String(h.name ?? ""),
+  ver: typeof h.ver === "string" ? h.ver : "",
+});
 
 const PERF_KEY = "ay.perf";
 // Force-log ("this was slow") threshold. 750ms hid everything a LAN user
@@ -196,12 +235,17 @@ export class RTCClient {
     if (!v2 && !ALLOW_LEGACY_PLAINTEXT)
       throw new Error("this link uses the old unencrypted protocol — ask the host to upgrade");
     const authToken = v2 ? await deriveAuthToken(s, this.room, this.host) : this.token;
+    // Start in parallel with signaling; fall back to the host's ICE list if
+    // signed out, unconfigured, or the hosted service is slow/unavailable. The
+    // wait is capped so hosted TURN can never delay an anonymous connection.
+    const hostedIce = optionalHostedIce(HOSTED_ICE_WAIT_MS);
     return new Promise((resolve, reject) => {
       // A local signaling server (wrangler dev) speaks plain ws, like ayrs's.
       const scheme = /^(localhost|127\.)/.test(this.host) ? "ws" : "wss";
       const ws = new WebSocket(`${scheme}://${this.host}/${this.room}`, [SUB]);
       this.ws = ws; // kept so close() can drop the signaling registration too
       mark("connect.start");
+      let preparingOffer = false;
       let pc,
         settled = false;
       const fail = (e) => {
@@ -229,12 +273,7 @@ export class RTCClient {
           resolve();
         }
       };
-      ws.onopen = () => (
-        mark("signal.open"),
-        ws.send(
-          JSON.stringify({ type: "hello", role: "client", v: 2, token: authToken, multi: true }),
-        )
-      );
+      ws.onopen = () => (mark("signal.open"), ws.send(JSON.stringify(clientHello(authToken))));
       // The member a host frame comes from; an older server's one host is "host".
       const fromOf = (m) => (typeof m.from === "string" && m.from ? m.from : "host");
       const ours = (m) => !this.member || fromOf(m) === this.member;
@@ -250,9 +289,7 @@ export class RTCClient {
           if (this._v2 && m.v !== 2)
             return fail(new Error("host is running an old agent-yes — ask it to upgrade"));
           if (Array.isArray(m.hosts)) {
-            this.roster = m.hosts
-              .filter((h) => h && typeof h.peer === "string")
-              .map((h) => ({ peer: h.peer, name: String(h.name ?? "") }));
+            this.roster = m.hosts.filter((h) => h && typeof h.peer === "string").map(rosterEntry);
             if (this.member && !this.roster.some((h) => h.peer === this.member))
               return fail(new Error("that host left the room"));
             this.member = this.member || this.roster[0]?.peer || null;
@@ -263,24 +300,28 @@ export class RTCClient {
         } else if (m.type === "host-join" || m.type === "host-leave") {
           if (!this.roster || typeof m.peer !== "string") return;
           this.roster = this.roster.filter((h) => h.peer !== m.peer);
-          if (m.type === "host-join")
-            this.roster.push({ peer: m.peer, name: String(m.name ?? "") });
+          if (m.type === "host-join") this.roster.push(rosterEntry(m));
           this.onroster(this.roster);
           // pc is created on the offer below so it can use the host-supplied
           // iceServers (incl. short-lived TURN creds for relaying behind NAT).
         } else if (m.type === "offer") {
           // Another member's offer (an older server fans out), or a repeat.
-          if (!ours(m) || pc) return;
+          if (!ours(m) || pc || preparingOffer) return;
+          preparingOffer = true;
           this.member = this.member || fromOf(m);
           mark("signal.offer", {
             iceServers: Array.isArray(m.iceServers) ? m.iceServers.length : 0,
           });
           if (!pc) {
+            const relayServers = await hostedIce;
+            if (settled || ws.readyState !== WebSocket.OPEN) return;
             pc = new RTCPeerConnection({
-              iceServers:
-                m.iceServers && m.iceServers.length
+              iceServers: [
+                ...relayServers,
+                ...(m.iceServers && m.iceServers.length
                   ? m.iceServers
-                  : [{ urls: "stun:stun.l.google.com:19302" }],
+                  : [{ urls: "stun:stun.l.google.com:19302" }]),
+              ],
             });
             this.pc = pc;
             pc.onicecandidate = (e) => {
@@ -342,8 +383,26 @@ export class RTCClient {
         }
       };
       ws.onerror = () => fail(new Error("signaling error"));
-      ws.onclose = () => fail(new Error("signaling closed"));
-      setTimeout(() => fail(new Error("connect timeout")), 8000);
+      // Keep the server's reason: a 1008 "room not open" (nobody ever hosted
+      // this room, i.e. a stale link) or "forbidden" (rotated room) is a dead
+      // link, not a network blip, and the console says so (roomFailHint).
+      ws.onclose = (e) =>
+        fail(
+          new Error(
+            e?.code === 1008 ? `room rejected: ${e.reason || "forbidden"}` : "signaling closed",
+          ),
+        );
+      // Past the offer means the host answered but no ICE path opened: say
+      // that, not a bare timeout, so a NAT problem is not read as "offline".
+      setTimeout(
+        () =>
+          fail(
+            new Error(
+              pc ? `no network path to host (ice ${pc.iceConnectionState})` : "connect timeout",
+            ),
+          ),
+        8000,
+      );
     });
   }
   // Seal an envelope and send it, serialized so wire order == counter order.

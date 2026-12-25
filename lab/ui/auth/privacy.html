@@ -41,6 +41,20 @@
         terminals and shared agent rooms. Signing in with Google does not itself grant access to an
         agent, change a terminal's permissions, or replace a room's access token.
       </p>
+      <h2>Optional device sync</h2>
+      <p>
+        Check Sync beside a saved room to share its credentials, agent status and schedule times
+        automatically with other open consoles signed in to the same account. New rooms start
+        unchecked. Browsers exchange the selected data directly over encrypted WebRTC connections
+        and save copies locally for offline use. Jobs keep running on their original hosts.
+      </p>
+      <p>
+        The account service verifies your session and relays connection setup messages. Room
+        identifiers, credentials, host details and schedules are never written to the account
+        database. Unchecking stops future sharing of that room when devices next connect. Signing
+        out clears received copies and sync selections on this browser. Rooms you saved yourself
+        stay available locally.
+      </p>
       <h2>Signing out</h2>
       <p>
         Signing out ends this browser session. It does not delete your account records or revoke

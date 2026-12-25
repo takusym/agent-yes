@@ -6,19 +6,86 @@
 import "./cwdGuard.ts";
 import { argv } from "process";
 import { spawn } from "child_process";
+import { resolve } from "node:path";
 import { parseCliArgs } from "./parseCliArgs.ts";
-import { invokedCliName } from "./invokedCli.ts";
+import { invokedCliName, legacyAliasNotice } from "./invokedCli.ts";
 import { logger } from "./logger.ts";
 import { checkAndAutoUpdate, displayVersion, versionString } from "./versionChecker.ts";
-import { getRustBinary } from "./rustBinary.ts";
+import { agentRuntime, getRustBinary, runnerOrNothing } from "./rustBinary.ts";
 import { buildRustArgs } from "./buildRustArgs.ts";
+import { launchRuntime } from "./launchRuntime.ts";
+
+// What `--version` says runs: this TypeScript CLI, and what would run the
+// agent this very command line starts (the Rust binaries' own `--version`,
+// `ayrs --version` for one, says `rust (debug|release)`).
+const runtimeNote = () => {
+  try {
+    return `ts; agents run in ${agentRuntime(launchRuntime(process.argv))}`;
+  } catch {
+    // Neither is meant to throw. Should one ever, the version line still comes.
+    return "ts";
+  }
+};
 
 // Ultra-fast path: skip heavy init for --version/-v
 {
   const rawArgs = process.argv.slice(2);
   if (rawArgs[0] === "-v" || rawArgs.includes("--version")) {
-    console.log(versionString());
+    console.log(versionString(runtimeNote()));
     process.exit(0);
+  }
+}
+
+// `ay box …`: management verbs exit here; `ay box <cli> …` is rewritten into a
+// normal `ay <cli> …` launch with the box shim on PATH, so the boxed agent is
+// tracked like any other (see ts/box/launch.ts). The shim itself runs
+// dist/box-exec.js, never this file. Before the worktree/subcommand blocks,
+// which would otherwise see `box` as the first word.
+if (process.argv[2] === "box" && !invokedCliName(process.argv)) {
+  if (process.platform === "win32") {
+    console.error("ay box: not supported on Windows yet — run it under WSL, macOS or Linux.");
+    process.exit(1);
+  }
+  const { classifyBoxArgs, prepareBoxLaunch } = await import("./box/launch.ts");
+  const kind = classifyBoxArgs(process.argv.slice(3));
+  if (kind.kind === "error") {
+    console.error(kind.message);
+    process.exit(1);
+  }
+  if (kind.kind === "manage") {
+    const { cmdBox } = await import("./box/cmd.ts");
+    process.exit(await cmdBox(process.argv.slice(3)));
+  }
+  try {
+    await prepareBoxLaunch(process.argv, kind);
+  } catch (e) {
+    console.error(`ay box: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
+  }
+}
+
+// Enter the worktree before config/subcommand modules inspect the cwd. The
+// shared parser owns option boundaries: flags after a CLI name or `--` stay
+// with that CLI/prompt. The option is stripped before any Rust dispatch.
+if (process.argv.slice(2).some((a) => a === "--worktree" || a.startsWith("--worktree="))) {
+  try {
+    const parsed = parseCliArgs(process.argv);
+    if (parsed.worktree !== undefined) {
+      if (parsed.appendPrompt || parsed.tray || parsed.install || process.argv.includes("--help")) {
+        throw new Error("--worktree is only supported for agent launches");
+      }
+      const { prepareManagedWorktree, takeWorktreeOption } = await import("./managedWorktree.ts");
+      const launch = takeWorktreeOption(process.argv.slice(2), parsed.worktree);
+      // Do not import SUPPORTED_CLIS here: it eagerly loads cwd-specific config.
+      // Normal CLI validation runs after entering the requested worktree.
+      if (!parsed.cli) throw new Error("--worktree requires an agent CLI");
+      const dir = await prepareManagedWorktree(process.cwd(), launch.name);
+      process.chdir(dir);
+      process.argv.splice(2, process.argv.length - 2, ...launch.args);
+    }
+  } catch (e) {
+    console.error(`ay --worktree: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
   }
 }
 
@@ -68,6 +135,10 @@ import { buildRustArgs } from "./buildRustArgs.ts";
   }
 }
 
+// Keep version, help, and management output unchanged; warn only on a legacy launch.
+const aliasNotice = legacyAliasNotice(process.argv);
+if (aliasNotice) process.stderr.write(`${aliasNotice}\n`);
+
 // `--cwd <dir>` on an agent run reads like an agent-yes flag but isn't one — it
 // is forwarded to the target CLI, so the agent runs wherever `ay` was invoked.
 // Point at `cd <dir> && …` once, then continue. Runs AFTER the subcommand fast
@@ -87,10 +158,34 @@ import { buildRustArgs } from "./buildRustArgs.ts";
 // Fast path: cached result (no network), so this adds near-zero latency most of the time.
 await checkAndAutoUpdate();
 
+// In the packed native package, where `ay` is the Rust binary: after a
+// self-update, run the launcher once so that the command is the binary again;
+// and once per home directory, say what was set up while `ay` was a script and
+// no longer works. A package without a launcher does neither.
+{
+  const { nativeRoot, relinkAfterUpdate, migrateOnce } = await import("./nativeMigration.ts");
+  const root = nativeRoot();
+  if (root) {
+    if (process.env.AGENT_YES_UPDATED) relinkAfterUpdate(root);
+    await migrateOnce(root);
+  }
+}
+
 logger.info(versionString());
 
 // Parse CLI arguments (no choices validation — SUPPORTED_CLIS loaded lazily below)
 const config = parseCliArgs(process.argv);
+const { loadCascadingConfig } = await import("./configLoader.ts");
+const { planClaudeStream } = await import("./stream/launch.ts");
+const streamCliConfig = (await loadCascadingConfig()).clis?.[config.cli];
+if (config.stream && !config.useRust && config.cli !== "claude")
+  throw new Error("--stream currently supports claude only in the TypeScript fallback runtime");
+const streamLaunch = planClaudeStream(
+  config.cli,
+  [...(streamCliConfig?.defaultArgs ?? []), ...config.nativeArgs],
+  config.explicitPrompt,
+  config.stream,
+);
 
 // --detach is implemented by the Rust-runtime fork below (same path as a nested
 // agent's fork-by-default). Refuse the contradictions up front rather than
@@ -109,7 +204,7 @@ if (config.detach && (config.attach || process.env.AGENT_YES_ATTACH === "1")) {
   console.error("--detach and --attach (or AGENT_YES_ATTACH=1) contradict each other.");
   process.exit(1);
 }
-if (config.detach && !config.useRust) {
+if (config.detach && !config.useRust && !streamLaunch) {
   console.error("--detach needs the Rust runtime (drop --no-rust / AGENT_YES_NO_RUST).");
   process.exit(1);
 }
@@ -158,7 +253,20 @@ if (!config.showVersion && !config.appendPrompt && !config.tray) {
   await warnIfCwdOccupied(process.argv);
 }
 
-// Handle --rust: spawn the Rust binary instead, fall back to TypeScript if unavailable
+// The env is a claim a harness can scrub; the process tree is not. When a
+// codex/claude shell tool dropped AGENT_YES_PID, recover the spawner from the
+// registered ancestor so the child still gets `<ay-init-msg>` and reports back.
+// Stamped on process.env so both runtimes inherit it unchanged. Real launches only;
+// skipped under test runners and with AGENT_YES_NO_INFER_PARENT=1.
+if (!config.showVersion && !config.appendPrompt && !config.tray && !process.env.AGENT_YES_PID) {
+  const { inferParentAgentPid } = await import("./spawnerAncestry.ts");
+  const parentPid = await inferParentAgentPid();
+  if (parentPid) process.env.AGENT_YES_PID = String(parentPid);
+}
+
+// Handle --rust (Rust-first): spawn the Rust binary first (including --stream
+// and NDJSON auto-detect sessions), falling back to TypeScript only when
+// --no-rust is passed or the Rust binary is unavailable.
 if (config.useRust) {
   let rustBinary: string | undefined;
 
@@ -171,6 +279,8 @@ if (config.useRust) {
       console.error("[rust] Falling back to TypeScript implementation.");
     }
   }
+  // Never the npm command `ay` itself: a file at a command's place is no runner.
+  if (rustBinary) rustBinary = runnerOrNothing(rustBinary, config.verbose);
 
   if (!rustBinary && config.detach) {
     console.error(
@@ -180,15 +290,54 @@ if (config.useRust) {
   }
 
   if (rustBinary) {
+    process.env.AGENT_YES_USAGE_RUNTIME = process.execPath;
+    if (process.argv[1]) process.env.AGENT_YES_USAGE_ENTRY = resolve(process.argv[1]);
     const { SUPPORTED_CLIS } = await import("./SUPPORTED_CLIS.ts");
-    const rustArgs = buildRustArgs(process.argv, config.cli, SUPPORTED_CLIS);
+    // For unseparated native stream invocations (`ay claude -p --output-format stream-json ...`),
+    // insert `--` before native CLI flags so flags like `-p` or `--verbose` are not consumed by
+    // clap. Preserve exact `buildRustArgs` output for `--stream` and already-separated `--` forms
+    // so front-door native dispatch and JS fallback stay byte-identical.
+    const argvTail = process.argv.slice(2);
+    const sepIdx = argvTail.indexOf("--");
+    const preSep = sepIdx === -1 ? argvTail : argvTail.slice(0, sepIdx);
+    const needsStreamSep =
+      Boolean(streamLaunch) &&
+      preSep.some((a) => a === "--output-format" || a.startsWith("--output-format="));
+    const rustArgs =
+      streamLaunch && needsStreamSep
+        ? [
+            `--cli=${config.cli}`,
+            ...(config.skipPermissions ? ["-y"] : []),
+            ...(config.resume ? ["-c"] : []),
+            "--",
+            ...streamLaunch.args,
+            ...(streamLaunch.prompt ? ["--", streamLaunch.prompt] : []),
+          ]
+        : buildRustArgs(process.argv, config.cli, SUPPORTED_CLIS);
 
     if (config.verbose) {
       console.log(`[rust] Using binary: ${rustBinary}`);
       console.log(`[rust] Args: ${rustArgs.join(" ")}`);
     }
 
-    // Nested + non-tty (e.g. an agent ran this via its Bash tool): detach the
+    // Detach stream sessions cleanly via `detachStream` (which prints the
+    // registered CLI pid, not the wrapper pid) when `--detach` is explicitly
+    // requested. Never auto-detach non-TTY stream sessions when `AGENT_YES_PID`
+    // is set — callers piping JSON/text stdin need stdio intact.
+    if (streamLaunch && config.detach) {
+      const { detachStream } = await import("./stream/detach.ts");
+      const record = await detachStream({
+        entry: rustBinary,
+        args: rustArgs,
+        cwd: config.cwd,
+        isBinary: true,
+      });
+      console.log(`Spawned ${record.cli} stream session as pid ${record.pid}.`);
+      console.log(`  ay tail ${record.pid}\n  ay send ${record.pid} "message"`);
+      process.exit(0);
+    }
+
+    // Non-tty stdout (e.g. an agent ran this via its Bash tool): detach the
     // agent so we don't block the parent's tool call for the whole session, then
     // print how to drive it and exit. `--attach`/AGENT_YES_ATTACH=1 opts out.
     const attach = config.attach || process.env.AGENT_YES_ATTACH === "1";
@@ -198,19 +347,44 @@ if (config.useRust) {
       waitForRegistration,
       confirmAgentStarted,
       predictedLogPath,
+      detachedChildEnv,
+      forkedChildStdin,
     } = await import("./forkNested.ts");
+    // Help/version requests and a CLI that is not installed stay in the
+    // foreground: their output and exit code are the whole point.
+    const cliFound = await (async () => {
+      try {
+        const { loadSharedCliDefaults } = await import("./configShared.ts");
+        const binary =
+          streamCliConfig?.binary ?? (await loadSharedCliDefaults())[config.cli]?.binary;
+        const { binaryOnPath } = await import("./forkNested.ts");
+        return binaryOnPath(binary || config.cli, process.env.PATH, {
+          pathExt: process.env.PATHEXT,
+        });
+      } catch {
+        return undefined; // unknown: decide as before
+      }
+    })();
     if (
+      !streamLaunch &&
       shouldForkNested({
         isTTY: Boolean(process.stdout.isTTY),
         ayPid: process.env.AGENT_YES_PID,
         attach,
         detach: config.detach,
+        cliArgs: config.cliArgs,
+        cliFound,
       })
     ) {
+      const { classifyStdin, isNestedPid } = await import("./pipeInput.ts");
+      const childStdin = forkedChildStdin({
+        stdinKind: classifyStdin(0),
+        nested: isNestedPid(process.env.AGENT_YES_PID),
+      });
       const forked = spawn(rustBinary, rustArgs, {
         detached: true,
-        stdio: "ignore",
-        env: process.env,
+        stdio: [childStdin, "ignore", "ignore"],
+        env: detachedChildEnv(process.env),
         cwd: process.cwd(),
       });
       const forkedPid = forked.pid;
@@ -226,16 +400,28 @@ if (config.useRust) {
       // union) — the callbacks run async, so control-flow analysis can't narrow a
       // union here anyway.
       let deathMsg: string | null = null;
+      // The wrapper's own exit code, once it is gone: 0 is an agent that already
+      // finished, anything else is passed on as this launcher's exit code.
+      let exitCode: number | null = null;
       forked.on("error", (err) => {
         deathMsg ??= `Failed to spawn agent: ${err.message}`;
       });
       forked.on("exit", (code, signal) => {
+        if (!signal) exitCode = code;
         deathMsg ??= `Agent exited immediately (${signal ?? `code ${code}`}). See: ay tail ${forkedPid}`;
       });
+      const finished = () => {
+        console.log(
+          `Spawned ${config.cli || "agent"} agent as pid ${forkedPid}; it already finished (exit 0).\n` +
+            `  ay tail ${forkedPid}    # read its output`,
+        );
+        process.exit(0);
+      };
       const registered = await waitForRegistration(forkedPid, 5000, () => deathMsg !== null);
       if (deathMsg) {
+        if (exitCode === 0) finished();
         console.error(deathMsg);
-        process.exit(1);
+        process.exit(exitCode || 1);
       }
       if (!registered) {
         forked.unref();
@@ -253,11 +439,30 @@ if (config.useRust) {
       const started = await confirmAgentStarted(forkedPid, 1500, () => deathMsg !== null);
       forked.unref();
       if (!started.ok) {
+        // The registry can say "exited" a moment before our exit event fires.
+        if (exitCode === null && forked.exitCode === null)
+          await new Promise((resolve) => {
+            forked.once("exit", resolve);
+            setTimeout(resolve, 1000);
+          });
+        exitCode ??= forked.exitCode;
+        if (exitCode === 0) finished();
         console.error(deathMsg ?? started.reason);
-        process.exit(1);
+        process.exit(exitCode || 1);
       }
       console.log(buildSpawnTutorial(config.cli || "agent", forkedPid));
       process.exit(0);
+    }
+
+    // Become the native binary (execve) instead of idling as its parent: a
+    // resident bun launcher costs ~11 MB per lane for nothing. Falls through to
+    // the spawn below where exec is unsupported or fails (AGENT_YES_NO_EXEC=1
+    // forces the spawn path).
+    // Loading the helper itself resolves bun:ffi. Node must reach spawn
+    // without evaluating that module.
+    if (process.versions.bun && (process.platform === "linux" || process.platform === "darwin")) {
+      const { execReplace } = await import("./execReplace.ts");
+      execReplace(rustBinary, rustArgs, process.env);
     }
 
     const child = spawn(rustBinary, rustArgs, {
@@ -289,9 +494,38 @@ if (config.useRust) {
   }
 }
 
+// TypeScript stream fallback (when --no-rust is set or Rust binary is unavailable).
+if (streamLaunch) {
+  const { runStream } = await import("./stream/runner.ts");
+  const args = [...streamLaunch.args];
+  if (config.skipPermissions) args.push("--dangerously-skip-permissions");
+  if (config.resume) args.push("--continue");
+  if (config.detach) {
+    const { detachStream } = await import("./stream/detach.ts");
+    const record = await detachStream({
+      entry: process.argv[1]!,
+      args: process.argv.slice(2),
+      cwd: config.cwd,
+    });
+    console.log(`Spawned ${record.cli} stream session as pid ${record.pid}.`);
+    console.log(`  ay tail ${record.pid}\n  ay send ${record.pid} "message"`);
+    process.exit(0);
+  }
+  await (await import("./usageCli.ts")).prepareUsage(config.cwd, config.cli);
+  process.exit(
+    await runStream({
+      ...config,
+      ...streamLaunch,
+      cliArgs: args,
+      binary: streamCliConfig?.binary,
+      input: process.stdin.isTTY ? undefined : process.stdin,
+    }),
+  );
+}
+
 // Handle --version: display version and exit (also reached when --version comes after other flags)
 if (config.showVersion) {
-  await displayVersion();
+  await displayVersion(runtimeNote());
   process.exit(0);
 }
 
@@ -356,6 +590,7 @@ if (config.verbose) {
 }
 
 const { default: cliYes } = await import("./index.ts");
+await (await import("./usageCli.ts")).prepareUsage(config.cwd, config.cli);
 const { exitCode } = await cliYes({ ...config, autoYes: config.autoYes });
 
 console.log("exiting process");

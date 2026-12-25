@@ -23,6 +23,9 @@ cp ../landing.html ./public/index.html
 # Shared account UI and the Google sign-in page live at the stable /auth/ path.
 mkdir -p ./public/auth
 cp ../auth/* ./public/auth/
+# Account-owned webhook management is a separate stable page.
+mkdir -p ./public/webhooks
+cp ../webhooks/* ./public/webhooks/
 # The room landing page (a room link opened in a browser). Its own directory so
 # the URL keeps its trailing slash: a bare /room WOULD match worker.ts's
 # signaling route (/^\/([A-Za-z0-9_-]{1,64})$/) on a websocket upgrade and be
@@ -43,7 +46,10 @@ cp ../setup.sh ../setup.ps1 ./public/
 # and any agent — verify which frontend a browser is actually running, even
 # an offline-cached PWA shell. sed-into-tmp keeps this POSIX (BSD/GNU) safe.
 build=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
-sed "s/__AY_BUILD__/$build/g" ./public/w/index.html > ./public/w/index.html.tmp
+# The agent-yes release the commit carries (AY_VERSION), so the console can mark
+# hosts older than itself. Empty if it can't be read: the page then doesn't know.
+version=$(sed -n 's/^  "version": "\([0-9][0-9A-Za-z.+-]*\)",$/\1/p' ../../../package.json | head -1)
+sed -e "s/__AY_BUILD__/$build/g" -e "s/__AY_VERSION__/$version/g" ./public/w/index.html > ./public/w/index.html.tmp
 mv ./public/w/index.html.tmp ./public/w/index.html
 
 # Build a channel-specific installer without forking the canonical scripts.
@@ -71,6 +77,12 @@ bun build ../../../ts/terminal/browser.ts --outfile ./public/w/terminal.js --for
 # Widget sensor lib (`import { AyWidget } from "agent-yes/widgets"` / agent-yes/widget):
 # an in-page agent sensor (selection/dom/screenshot) an agent reads via `ay widget`.
 bun build ../../../ts/widget/browser.ts --outfile ./public/w/widget.js --format esm --target browser --minify
+
+# The browser extension (userscript) and its page at /ext/. ext/ is its own
+# package (vite-plugin-monkey), so install it here; beta builds point the script
+# at the beta origin so it updates from there.
+(cd ../../../ext && bun install --frozen-lockfile)
+bun ../../../ext/hosted.ts ./public/ext "${AGENT_YES_ORIGIN:-https://agent-yes.com}"
 
 cp _headers ./public/_headers
 bun ../../../scripts/build-rgui.ts ./public/r

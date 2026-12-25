@@ -48,6 +48,22 @@ export function createFrameScheduler(
   };
 }
 
+// Spots output the WebGL renderer handles badly. It caches one bitmap per glyph
+// AND colour, so output with an unbounded set of colours (per-character
+// truecolor gradients) never hits the cache and re-uploads atlas pages every
+// frame, dropping to a few fps. Ordinary output, even a busy truecolor TUI,
+// adds almost no pages once warm. Call the result for each page added; it
+// returns true once `limit` were added within `windowMs`. The window is long
+// because a thrashing renderer is slow, and so adds pages slowly too.
+export function createAtlasGuard(limit = 8, windowMs = 5000) {
+  let added = [];
+  return (now) => {
+    added = added.filter((t) => now - t < windowMs);
+    added.push(now);
+    return added.length >= limit;
+  };
+}
+
 // Resize has two very different kinds of work. While the pointer/window is
 // moving, keep the display responsive with at most one cheap callback per
 // frame. Expensive layout (xterm font metrics, overlays, tree wires) runs once
@@ -316,6 +332,114 @@ export function resLabel(stats) {
 // Task-progress badge ("2/5") from the agent's parsed todo block (e.tasks =
 // { done, total }, computed live in /api/ls). Empty string when no todo block was
 // confidently detected — the badge is omitted entirely, never shown as "0/0".
+// Why a share room is not connecting, from RTCClient.connect()'s error, as a
+// short row label plus a tooltip that says what to do. null when the error is
+// not one we can explain (the row then just shows "offline").
+export function roomFailHint(err) {
+  const m = String(err ?? "");
+  if (!m) return null;
+  if (/room not open/.test(m))
+    return {
+      label: "not hosted",
+      tip:
+        "No host has ever opened this room: the link is stale (or the daemon " +
+        "hosts a different room). Run `ay serve status` on the host and open " +
+        "the share link it prints.",
+    };
+  if (/room rejected/.test(m))
+    return {
+      label: "link rejected",
+      tip:
+        "The signaling server rejected this link (" +
+        m.replace(/^room rejected: /, "") +
+        "): the room was rotated. Get the current link with `ay serve status`.",
+    };
+  if (/no host in room|that host left/.test(m))
+    return { label: "host offline", tip: "The room exists but no host is in it right now." };
+  if (/no network path/.test(m))
+    return {
+      label: "unreachable",
+      tip:
+        "The host answered but no network path opened (NAT/firewall). For a " +
+        "host behind NAT (e.g. Docker): ay serve install --webrtc " +
+        "--ice-public-ip auto --ice-udp-port 47000 and publish that UDP port, " +
+        "or give it a TURN relay (CF_TURN_KEY_ID + CF_TURN_API_TOKEN).",
+    };
+  if (/old agent-yes|old unencrypted/.test(m)) return { label: "upgrade host", tip: m };
+  return null;
+}
+
+// ---- agent-yes versions of a room's hosts ---------------------------------
+// A host's version is what its own /api/version says once connected, else
+// what it reported in its room hello (the roster, lab/ui/cf/roomRouting.ts).
+// A host is marked when it is older than the newest host in its room, or than
+// the release this page was built from (index.html's AY_VERSION, "" unknown).
+
+const VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+// -1 / 0 / 1 like a sort comparator; null when either is not a version. A
+// prerelease sorts below its release (the order roomRouting.ts uses too).
+export function compareVersions(a, b) {
+  const x = VERSION_RE.exec(String(a ?? ""));
+  const y = VERSION_RE.exec(String(b ?? ""));
+  if (!x || !y) return null;
+  for (let i = 1; i <= 3; i++) {
+    const d = Number(x[i]) - Number(y[i]);
+    if (d) return Math.sign(d);
+  }
+  if (!x[4] || !y[4]) return x[4] ? -1 : y[4] ? 1 : 0;
+  const p = x[4].split(".");
+  const q = y[4].split(".");
+  for (let i = 0; i < Math.max(p.length, q.length); i++) {
+    if (p[i] === undefined) return -1;
+    if (q[i] === undefined) return 1;
+    const pn = /^\d+$/.test(p[i]);
+    const qn = /^\d+$/.test(q[i]);
+    if (pn && qn && Number(p[i]) !== Number(q[i])) return Math.sign(Number(p[i]) - Number(q[i]));
+    if (pn !== qn) return pn ? -1 : 1;
+    if (!pn && p[i] !== q[i]) return p[i] < q[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+const UPDATE_HOW =
+  "restart it (agent-yes updates itself when it starts), or run " +
+  "bun add -g agent-yes@latest (or npm install -g agent-yes@latest) on it";
+
+// One host's version chip: null when its version is unknown, else
+// { label, old, tip }. `room`: the known versions of every host in its room.
+export function hostVersionMark(ver, room = [], page = "") {
+  if (compareVersions(ver, ver) === null) return null;
+  let newest = ver;
+  for (const v of room) if (compareVersions(v, newest) > 0) newest = v;
+  const fromPage = compareVersions(page, newest) > 0;
+  const ref = fromPage ? page : newest;
+  if (compareVersions(ver, ref) >= 0) return { label: ver, old: false, tip: `agent-yes ${ver}` };
+  const than = fromPage ? `this console's build (${ref})` : `the newest host in this room (${ref})`;
+  return {
+    label: ver,
+    old: true,
+    tip: `agent-yes ${ver} is older than ${than}. Update: ${UPDATE_HOW}.`,
+  };
+}
+
+// A room row's version chip from its hosts [{ name, ver }]: null when none has
+// a known version; else the version, or the "lowest–highest" range, `old` when
+// any host is marked, and a tooltip with one line per host.
+export function roomVersionMark(hosts, page = "") {
+  const known = (hosts || []).filter((h) => h && compareVersions(h.ver, h.ver) !== null);
+  if (!known.length) return null;
+  const vers = known.map((h) => h.ver).sort(compareVersions);
+  const lo = vers[0];
+  const hi = vers[vers.length - 1];
+  const marks = known.map((h) => ({ name: h.name, m: hostVersionMark(h.ver, vers, page) }));
+  return {
+    label: compareVersions(lo, hi) === 0 ? lo : `${lo}–${hi}`,
+    old: marks.some((x) => x.m.old),
+    tip: marks.map((x) => `${x.name || "host"}: ${x.m.tip}`).join("\n"),
+  };
+}
+
 export function taskLabel(e) {
   const t = e.tasks;
   if (!t || typeof t.total !== "number" || t.total <= 0) return "";
@@ -686,7 +810,7 @@ export function forestOrder(entries) {
 // display order. Headers (room/peer) are non-selectable; only 'agent' rows are.
 // A purely local fleet (one room, one unlabelled host) yields only agent rows —
 // identical to forestOrder — so the common case stays a plain agent tree.
-export function layeredRows(entries) {
+export function layeredRows(entries, { showHost = false } = {}) {
   const multiRoom = new Set(entries.map((e) => e._room || "")).size > 1;
 
   // Container nodes carry a `kind`/`label` for headers; agent nodes carry an
@@ -718,7 +842,7 @@ export function layeredRows(entries) {
       const agentNodes = agentForestNodes(pe).map(toAgentNode);
       const host = pe[0]?._host || "";
       const label = host && labelCounts.get(host) > 1 ? `${host} (${String(src).slice(-6)})` : host;
-      if (multiPeer && label)
+      if ((multiPeer || showHost) && label)
         underRoom.push({ kind: "peer", label, room: rid, host, src, children: agentNodes });
       else underRoom.push(...agentNodes); // single/unlabelled peer hidden
     }

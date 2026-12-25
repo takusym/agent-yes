@@ -1,6 +1,11 @@
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { readFile } from "fs/promises";
-import { describe, expect, it } from "vitest";
+import os from "os";
+import path from "path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ayrsServeEnv,
+  daemonRegistration,
   installerArgv,
   LEGACY_AYRS_TASK,
   legacyAyrsTaskArgv,
@@ -8,17 +13,66 @@ import {
   probeDaemon,
   isNoNodeExecError,
   oxmgrCmd,
+  oxmgrStatePath,
+  oxmgrStoredCommands,
   oxmgrVersionHasWindowsFix,
   parseGitUrl,
   portlessConsoleUrl,
+  recordWireSendInbox,
+  recheckGuardedSendTarget,
+  runningDaemonVersion,
+  sendTargetMismatch,
+  serveBanner,
+  serveVersionPayload,
   shareLinkStatus,
   vendorAssetType,
 } from "./serve.ts";
 
 describe("portlessConsoleUrl", () => {
   it("uses the stable local HTTPS hostname and keeps auth in the fragment", () => {
-    expect(portlessConsoleUrl()).toBe("https://agent-yes.localhost/");
-    expect(portlessConsoleUrl("a b")).toBe("https://agent-yes.localhost/#k=a%20b");
+    const savedPortlessUrl = process.env.PORTLESS_URL;
+    delete process.env.PORTLESS_URL;
+    try {
+      expect(portlessConsoleUrl()).toBe("https://agent-yes.localhost/");
+      expect(portlessConsoleUrl("a b")).toBe("https://agent-yes.localhost/#k=a%20b");
+    } finally {
+      if (savedPortlessUrl === undefined) delete process.env.PORTLESS_URL;
+      else process.env.PORTLESS_URL = savedPortlessUrl;
+    }
+  });
+});
+
+describe("serveBanner", () => {
+  const base = {
+    scheme: "http",
+    host: "0.0.0.0",
+    uiHost: "127.0.0.1",
+    port: 7432,
+    token: "tok-1111",
+    tokenFile: "/x/state/.serve-token",
+    portless: false,
+    https: false,
+  };
+  it("shows the token to a terminal", () => {
+    const b = serveBanner({ ...base, tty: true });
+    expect(b).toContain("token:    tok-1111\n");
+    expect(b).toContain("  http://127.0.0.1:7432/#k=tok-1111\n");
+    expect(b).toContain("  ay remote add <alias> http://tok-1111@<host>:7432\n");
+  });
+  it("keeps the token out of a log and says where it is", () => {
+    for (const portless of [false, true]) {
+      const b = serveBanner({ ...base, portless, tty: false });
+      expect(b).not.toContain("tok-1111");
+      expect(b).not.toContain("#k=");
+      expect(b).toContain("token:    not logged; it is in /x/state/.serve-token (mode 0600)\n");
+      expect(b).toContain("  ay ls   <token>@<host>:7432\n");
+    }
+    expect(serveBanner({ ...base, tty: false })).toContain("  http://127.0.0.1:7432/\n");
+  });
+  it("names --token as the source when the token did not come from the file", () => {
+    const b = serveBanner({ ...base, tokenFile: null, tty: false });
+    expect(b).not.toContain("tok-1111");
+    expect(b).toContain("token:    not logged; it is the --token value\n");
   });
 });
 
@@ -96,14 +150,17 @@ describe("manager spawns pass a live env snapshot", () => {
     // Grab each Bun.spawn(...) call whose argv mentions a manager binary.
     // Capture from the call opening through the options object's closing `})`.
     const calls = src.match(
-      /Bun\.spawn\((?:\[[^\]]*\bm(?:gr)?\.bin[^\]]*\]|startArgv|installer),[\s\S]*?\}\)/g,
+      /Bun\.spawn\((?:\[[^\]]*\bm(?:gr)?\.bin[^\]]*\]|startArgv|installer|cmd),[\s\S]*?\}\)/g,
     );
-    expect(calls?.length).toBeGreaterThanOrEqual(7);
+    // Most manager commands go through runManagerCmd's single `Bun.spawn(cmd, …)`.
+    expect(calls?.length).toBeGreaterThanOrEqual(4);
     for (const call of calls!) {
       // Require a real liveEnv() env option, not just the substring "env:"
       // (which a comment inside the options object could satisfy).
+      // runManagerCmd also takes a caller's env (`opts.env ?? liveEnv()`);
+      // its one caller, the pm2 start, builds it on liveEnv() (pm2StartEnv).
       expect(call, `missing explicit env in: ${call.slice(0, 80)}`).toMatch(
-        /env: (?:\{\s*(?:\.\.\.)?)?liveEnv\(\)/,
+        /env: (?:opts\.env \?\? )?(?:\{\s*(?:\.\.\.)?)?liveEnv\(\)/,
       );
     }
   });
@@ -224,6 +281,210 @@ describe("probeDaemon", () => {
   });
 });
 
+// What oxmgr keeps for each entry, as its state file holds it (and as
+// `oxmgr list --json` prints it from 0.5.0 on): the program in `command`, its
+// arguments in `args`, split already, and many fields more. The shape below
+// is what oxmgr 0.4.0 and 0.7.0 wrote for an entry made the way `ay schedule`
+// makes one. Reading the file starts nothing; an oxmgr command can.
+describe("oxmgrStoredCommands", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "ay-oxmgr-state-"));
+  const state = (name: string, content: string) => {
+    const file = path.join(dir, name);
+    writeFileSync(file, content);
+    return file;
+  };
+
+  it("gives each entry's name and the words of its command", async () => {
+    const file = state(
+      "state.json",
+      JSON.stringify({
+        next_id: 3,
+        processes: [
+          {
+            id: 1,
+            name: "agent-yes",
+            command: "/home/alice/.bun/bin/bun",
+            args: ["/x/node_modules/agent-yes/dist/agent-yes.js", "serve", "--port", "7432"],
+            env: { AY_NAME: "alpha" },
+            desired_state: "running",
+          },
+          {
+            id: 2,
+            name: "agent-yes-cron-claude-1a2b3c",
+            // A path with a blank in it stays one word: oxmgr split the line.
+            command: "/home/alice/bin dir/bun",
+            args: ["/home/alice/.bun/bin/ay", "claude", "--", "say hello world"],
+            cron_restart: "0 3 * * *",
+            restart_policy: "never",
+            desired_state: "running",
+          },
+        ],
+      }),
+    );
+
+    expect(await oxmgrStoredCommands(file)).toEqual([
+      {
+        name: "agent-yes",
+        words: [
+          "/home/alice/.bun/bin/bun",
+          "/x/node_modules/agent-yes/dist/agent-yes.js",
+          "serve",
+          "--port",
+          "7432",
+        ],
+      },
+      {
+        name: "agent-yes-cron-claude-1a2b3c",
+        words: [
+          "/home/alice/bin dir/bun",
+          "/home/alice/.bun/bin/ay",
+          "claude",
+          "--",
+          "say hello world",
+        ],
+      },
+    ]);
+  });
+
+  it("is empty when the file is not there, is not JSON, or holds no list of entries", async () => {
+    expect(await oxmgrStoredCommands(path.join(dir, "no-such.json"))).toEqual([]);
+    expect(await oxmgrStoredCommands(state("torn.json", '{"processes": ['))).toEqual([]);
+    expect(await oxmgrStoredCommands(state("null.json", "null"))).toEqual([]);
+    expect(await oxmgrStoredCommands(state("other.json", '{"processes": {"a": 1}}'))).toEqual([]);
+    expect(await oxmgrStoredCommands(state("none.json", '{"next_id": 1}'))).toEqual([]);
+  });
+
+  it("passes over an entry without a name or a command, and words that are no text", async () => {
+    const file = state(
+      "odd.json",
+      JSON.stringify({
+        processes: [
+          null,
+          { name: "no-command" },
+          { command: "/bin/true" },
+          { name: "no-args", command: "/bin/true" },
+          { name: "odd-args", command: "/bin/echo", args: ["a", 1, null, "b"] },
+          { name: "args-no-list", command: "/bin/echo", args: "a b" },
+        ],
+      }),
+    );
+
+    expect(await oxmgrStoredCommands(file)).toEqual([
+      { name: "no-args", words: ["/bin/true"] },
+      { name: "odd-args", words: ["/bin/echo", "a", "b"] },
+      { name: "args-no-list", words: ["/bin/echo"] },
+    ]);
+  });
+});
+
+// For ts/nativeMigration.ts: is a serve daemon still on an older version?
+// Everything it reads is a file under a home of this test's own, and the
+// "daemon" is a server of this test. No process manager is involved: that is
+// the point of it.
+describe("runningDaemonVersion", () => {
+  // Both are read from the environment at each call. The home directory is
+  // not (bun keeps the one it started with), so it is passed in.
+  const names = ["AGENT_YES_HOME", "OXMGR_HOME"] as const;
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  let home: string;
+  let closers: (() => void)[] = [];
+
+  beforeEach(() => {
+    home = mkdtempSync(path.join(os.tmpdir(), "ay-daemon-version-"));
+    mkdirSync(path.join(home, ".agent-yes"));
+    mkdirSync(path.join(home, "oxmgr"));
+    process.env.AGENT_YES_HOME = path.join(home, ".agent-yes");
+    process.env.OXMGR_HOME = path.join(home, "oxmgr");
+  });
+  afterEach(() => {
+    for (const close of closers) close();
+    closers = [];
+    for (const name of names) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  /** A server that answers /api/version to the bearer of `token`; returns its port. */
+  async function daemon(version: string, token: string): Promise<number> {
+    const { createServer } = await import("node:http");
+    const srv = createServer((req, res) => {
+      if (req.url !== "/api/version" || req.headers.authorization !== `Bearer ${token}`) {
+        res.statusCode = 401;
+        res.end();
+        return;
+      }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ version }));
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    closers.push(() => srv.close());
+    return (srv.address() as { port: number }).port;
+  }
+  const token = (value: string) =>
+    writeFileSync(path.join(home, ".agent-yes", ".serve-token"), value + "\n");
+  const registered = (...serveArgs: string[]) =>
+    writeFileSync(
+      path.join(home, "oxmgr", "state.json"),
+      JSON.stringify({
+        processes: [
+          {
+            name: "agent-yes",
+            command: "/home/alice/.bun/bin/bun",
+            args: ["/x/node_modules/agent-yes/dist/agent-yes.js", "serve", ...serveArgs],
+          },
+        ],
+      }),
+    );
+  const portless = (port: number) => {
+    mkdirSync(path.join(home, ".portless"));
+    writeFileSync(
+      path.join(home, ".portless", "routes.json"),
+      JSON.stringify([{ hostname: "agent-yes.localhost", port }]),
+    );
+  };
+
+  it("asks the port in the registered daemon's arguments", async () => {
+    token("tok-1111");
+    const port = await daemon("1.320.2", "tok-1111");
+
+    registered("--port", String(port));
+    expect(await runningDaemonVersion(2000, home)).toBe("1.320.2");
+    registered(`--port=${port}`, "--share");
+    expect(await runningDaemonVersion(2000, home)).toBe("1.320.2");
+  });
+
+  it("asks the port that portless routes to the console when the daemon names none", async () => {
+    token("tok-1111");
+    portless(await daemon("1.319.0", "tok-1111"));
+
+    // Registered without a port, and not registered with oxmgr at all.
+    registered("--share");
+    expect(await runningDaemonVersion(2000, home)).toBe("1.319.0");
+    rmSync(path.join(home, "oxmgr", "state.json"));
+    expect(await runningDaemonVersion(2000, home)).toBe("1.319.0");
+  });
+
+  it("is null when no daemon can be asked", async () => {
+    const port = await daemon("1.320.2", "tok-1111");
+
+    // No token: nothing to ask with.
+    registered("--port", String(port));
+    expect(await runningDaemonVersion(2000, home)).toBeNull();
+    // A token the daemon does not take.
+    token("another");
+    expect(await runningDaemonVersion(2000, home)).toBeNull();
+    token("tok-1111");
+    // A webrtc-only daemon opens no port.
+    registered("--webrtc", "--port", String(port));
+    expect(await runningDaemonVersion(2000, home)).toBeNull();
+    // No port to be found anywhere.
+    registered();
+    expect(await runningDaemonVersion(2000, home)).toBeNull();
+  });
+});
+
 // `ay serve status` reads ~/.agent-yes/.share-link, which outlives the daemon
 // config that minted it: reinstalling without --share leaves the file behind
 // while nothing hosts the room. The link must then be flagged stale, not shown
@@ -277,6 +538,7 @@ describe("vendorAssetType", () => {
       "addon-fit.min.js",
       "addon-web-links.min.js",
       "addon-clipboard.min.js",
+      "addon-webgl.min.js",
     ]) {
       expect(vendorAssetType(js)).toBe("text/javascript; charset=utf-8");
     }
@@ -362,6 +624,52 @@ describe("serveLauncher", () => {
       }),
     ).toEqual(["C:/bun.exe", "C:/repo/alpha/dist/cli.js"]);
   });
+
+  // In the packed native package the `ay` on PATH resolves to the Rust binary
+  // (rustify's launcher links it at <package>/rustify/ay). bun cannot run that
+  // file, so the daemon is registered with the package's JavaScript entry.
+  // Regular files only, so it runs on Windows too.
+  it("registers the package's JavaScript entry when `ay` resolves to the native command", () => {
+    const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "ay-serve-launcher-")));
+    try {
+      const root = path.join(base, "node_modules", "agent-yes");
+      mkdirSync(path.join(root, "dist"), { recursive: true });
+      mkdirSync(path.join(root, "rustify"));
+      writeFileSync(path.join(root, "package.json"), "{}");
+      writeFileSync(path.join(root, "rustify", "package.json"), "{}");
+      const entry = path.join(root, "dist", "agent-yes.js");
+      writeFileSync(entry, "#!/usr/bin/env bun\n");
+      const command = path.join(root, "rustify", "ay");
+      writeFileSync(command, "\x7fELF");
+      // The bin directory's link, as realpath resolves it.
+      const link = path.join(base, "bin", "ay");
+      const resolved = (p: string) => (p === link ? command : p);
+
+      for (const platform of ["linux", "darwin"] as const) {
+        expect(
+          serveLauncher({
+            which: link,
+            script: "/x/cli.js",
+            execPath: "/usr/bin/bun",
+            platform,
+            realpath: resolved,
+          }),
+        ).toEqual(["/usr/bin/bun", entry]);
+      }
+      // The same for this process's own entry, when nothing is on PATH.
+      expect(
+        serveLauncher({
+          which: null,
+          script: command,
+          execPath: "/usr/bin/bun",
+          platform: "linux",
+          realpath: resolved,
+        }),
+      ).toEqual(["/usr/bin/bun", entry]);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });
 
 // A scheduled-task host from before the oxmgr move keeps the WebRTC room; the
@@ -385,5 +693,265 @@ describe("legacyAyrsTaskArgv", () => {
       LEGACY_AYRS_TASK,
       "/f",
     ]);
+  });
+});
+
+// ayrs runs from a version cache with no lab/ui beside it, so the launcher must
+// hand it the package's console assets or the HTTP console 404s.
+describe("ayrsServeEnv", () => {
+  it("points ayrs at the package's lab/ui by default", () => {
+    const env = ayrsServeEnv({ PATH: "/usr/bin" });
+    expect(env.PATH).toBe("/usr/bin");
+    expect(path.basename(env.AGENT_YES_UI_DIR!)).toBe("ui");
+    expect(existsSync(path.join(env.AGENT_YES_UI_DIR!, "index.html"))).toBe(true);
+  });
+
+  it("keeps a caller-supplied AGENT_YES_UI_DIR", () => {
+    expect(ayrsServeEnv({ AGENT_YES_UI_DIR: "/custom/ui" }, "/pkg/lab/ui").AGENT_YES_UI_DIR).toBe(
+      "/custom/ui",
+    );
+    expect(ayrsServeEnv({}, "/pkg/lab/ui").AGENT_YES_UI_DIR).toBe("/pkg/lab/ui");
+  });
+});
+
+describe("oxmgrStatePath", () => {
+  it("honors OXMGR_HOME", () => {
+    expect(oxmgrStatePath({ OXMGR_HOME: "/x/ox" }, "linux", "/home/alice")).toBe(
+      path.join("/x/ox", "state.json"),
+    );
+  });
+  it("uses the platform data dir otherwise", () => {
+    expect(oxmgrStatePath({}, "linux", "/home/alice")).toBe(
+      path.join("/home/alice", ".local", "share", "oxmgr", "state.json"),
+    );
+    expect(oxmgrStatePath({ XDG_DATA_HOME: "/d" }, "linux", "/home/alice")).toBe(
+      path.join("/d", "oxmgr", "state.json"),
+    );
+    expect(oxmgrStatePath({}, "darwin", "/Users/alice")).toBe(
+      path.join("/Users/alice", "Library", "Application Support", "oxmgr", "state.json"),
+    );
+  });
+  it("reads %LOCALAPPDATA%\\oxmgr on Windows, where oxmgr keeps its state", () => {
+    const env = { LOCALAPPDATA: "/u/Local", APPDATA: "/u/Roaming" };
+    const local = path.join("/u/Local", "oxmgr", "state.json");
+    const roaming = path.join("/u/Roaming", "oxmgr", "state.json");
+    const none = () => false;
+    expect(oxmgrStatePath(env, "win32", "/u", none)).toBe(local);
+    expect(oxmgrStatePath(env, "win32", "/u", (p) => p === local || p === roaming)).toBe(local);
+    expect(oxmgrStatePath({}, "win32", "/u", none)).toBe(
+      path.join("/u", "AppData", "Local", "oxmgr", "state.json"),
+    );
+  });
+  it("falls back to %APPDATA%\\oxmgr when only that file exists", () => {
+    const env = { LOCALAPPDATA: "/u/Local", APPDATA: "/u/Roaming" };
+    const roaming = path.join("/u/Roaming", "oxmgr", "state.json");
+    expect(oxmgrStatePath(env, "win32", "/u", (p) => p === roaming)).toBe(roaming);
+    expect(oxmgrStatePath({ OXMGR_HOME: "/x/ox", ...env }, "win32", "/u", () => true)).toBe(
+      path.join("/x/ox", "state.json"),
+    );
+  });
+});
+
+describe("daemonRegistration", () => {
+  const link = `https://agent-yes.com/w/#r1:e1.${"ab".repeat(32)}:j1.${"cd".repeat(32)}`;
+  const base = { priorArgs: null, priorEnv: {}, env: {} };
+
+  it("registers a bare --webrtc and moves the link into the oxmgr env", () => {
+    const r = daemonRegistration({
+      ...base,
+      manager: "oxmgr",
+      args: ["--webrtc", link, "--join", "--port", "7432"],
+    });
+    expect(r.args).toEqual(["--webrtc", "--join", "--port", "7432"]);
+    expect(r.args.join(" ")).not.toContain("e1.");
+    expect(r.env.AY_WEBRTC_URL).toBe(link);
+    expect(r.logical).toEqual(["--webrtc", link, "--join", "--port", "7432"]);
+  });
+
+  it("keeps a re-install of the same registration unchanged", () => {
+    const prior = { priorArgs: ["--webrtc", "--port", "7432"], priorEnv: { AY_WEBRTC_URL: link } };
+    const r = daemonRegistration({ ...base, ...prior, manager: "oxmgr", args: [] });
+    expect(r.args).toEqual(prior.priorArgs);
+    expect(r.env).toEqual(prior.priorEnv);
+    expect(r.logical).toEqual(["--webrtc", link, "--port", "7432"]);
+  });
+
+  it("moves the link out of an older registration's args", () => {
+    const r = daemonRegistration({
+      ...base,
+      manager: "oxmgr",
+      args: [],
+      priorArgs: ["--webrtc", link, "--port", "7432"],
+    });
+    expect(r.args).toEqual(["--webrtc", "--port", "7432"]);
+    expect(r.env.AY_WEBRTC_URL).toBe(link);
+  });
+
+  it("drops the registered link when new args name none", () => {
+    const r = daemonRegistration({
+      ...base,
+      manager: "oxmgr",
+      args: ["--webrtc"],
+      priorArgs: ["--webrtc"],
+      priorEnv: { AY_WEBRTC_URL: link, AY_NAME: "alpha" },
+    });
+    expect(r.args).toEqual(["--webrtc"]);
+    expect(r.env).toEqual({ AY_NAME: "alpha" });
+  });
+
+  it("leaves pm2 registrations as they were", () => {
+    const args = ["--webrtc", link];
+    expect(daemonRegistration({ ...base, manager: "pm2", args })).toEqual({
+      logical: args,
+      args,
+      env: {},
+    });
+  });
+});
+
+describe("recordWireSendInbox for remote stream deliveries", () => {
+  it("records wire messages in the recipient inbox so ay reply sees them and reports the provenance refusal", async () => {
+    const { readMailbox } = await import("./messageLog.ts");
+    const { resolveReplyRoute } = await import("./replyRoute.ts");
+    const cwd = mkdtempSync(path.join(os.tmpdir(), "ay-stream-wire-inbox-"));
+    try {
+      const envelope =
+        `<ay-remote-msg-3f9a1c2e from="claude alice@box:/repo/alpha:main#1111" ` +
+        `reply='ay send fleet:pe000000bbbb "..."'>\nhi from remote\n</ay-remote-msg-3f9a1c2e>`;
+      await recordWireSendInbox({
+        record: { pid: 2222, cli: "claude", cwd, agent_id: "me000000aaaa" },
+        from: { pid: 1111, cli: "claude", cwd: "/repo/alpha", agent_id: "pe000000bbbb" },
+        msg: envelope,
+        stream: true,
+      });
+      const inbox = await readMailbox(cwd, "inbox");
+      expect(inbox).toHaveLength(1);
+      expect(inbox[0]).toMatchObject({
+        remote: "wire",
+        body: envelope,
+        confirmed: false,
+        submission: "unchecked",
+      });
+      const route = resolveReplyRoute(inbox, { agent_id: "me000000aaaa", pid: 2222 }, "3f9a1c2e");
+      expect(route.ok).toBe(false);
+      if (!route.ok) {
+        expect(route.error).toMatch(/remote delivery without verified transport provenance/);
+        expect(route.error).not.toMatch(/no message 3f9a1c2e/);
+      }
+
+      // Guard against regressing the stream /api/send early return before inbox recording.
+      const serveSrc = await readFile(path.join(__dirname, "serve.ts"), "utf-8");
+      const streamBranch = serveSrc.slice(
+        serveSrc.indexOf('if (record.mode === "stream") {'),
+        serveSrc.indexOf("if (isRedundantViewerReply(raw, msg))"),
+      );
+      expect(streamBranch).toContain("await recordWireInbox()");
+      expect(streamBranch.indexOf("await recordWireInbox()")).toBeLessThan(
+        streamBranch.indexOf('mode: "stream"'),
+      );
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("sendTargetMismatch", () => {
+  const rec = { pid: 2222, cli: "bash", agent_id: "a1b2c3d4e5f6", started_at: 1_700_000_000_000 };
+
+  it("allows sends with no expectations or matching pid, cli, agent_id and started_at", () => {
+    expect(sendTargetMismatch(rec, {})).toBeNull();
+    expect(
+      sendTargetMismatch(rec, {
+        expectedPid: 2222,
+        expectedCli: "BASH",
+        expectedAgentId: "A1B2C3D4E5F6",
+        expectedStartedAt: 1_700_000_000_000,
+      }),
+    ).toBeNull();
+  });
+
+  it("rejects pid, cli, agent_id, or started_at drift between inspection and delivery", () => {
+    expect(sendTargetMismatch(rec, { expectedPid: 1111 })).toContain("expected pid 1111");
+    expect(sendTargetMismatch(rec, { expectedPid: 2222, expectedCli: "codex" })).toContain(
+      "expected cli codex",
+    );
+    expect(
+      sendTargetMismatch(rec, { expectedPid: 2222, expectedAgentId: "deadbeef1234" }),
+    ).toContain("expected agent_id deadbeef1234");
+    expect(
+      sendTargetMismatch(rec, { expectedPid: 2222, expectedStartedAt: 1_700_000_000_999 }),
+    ).toContain("expected started_at 1700000000999");
+    expect(
+      sendTargetMismatch({ pid: 2222, cli: "bash" }, { expectedAgentId: "a1b2c3d4e5f6" }),
+    ).toContain("resolved agent_id none");
+    expect(
+      sendTargetMismatch({ pid: 2222, cli: "bash" }, { expectedStartedAt: 1_700_000_000_000 }),
+    ).toContain("resolved started_at none");
+  });
+});
+
+describe("serveVersionPayload", () => {
+  it("advertises sendTargetGuard: true alongside the package version", () => {
+    const payload = serveVersionPayload();
+    expect(typeof payload.version).toBe("string");
+    expect(payload.version.length).toBeGreaterThan(0);
+    expect(payload.sendTargetGuard).toBe(true);
+  });
+});
+
+describe("recheckGuardedSendTarget", () => {
+  const rec = { pid: 2222, cli: "codex", agent_id: "a1b2c3d4e5f6", started_at: 1_700_000_000_000 };
+  const body = { keyword: "2222", expectedPid: 2222, expectedCli: "codex" };
+  const alive = () => true;
+
+  it("skips unguarded sends entirely", async () => {
+    const resolve = vi.fn(async () => {
+      throw new Error("should not resolve");
+    });
+    expect(await recheckGuardedSendTarget(rec, { keyword: "x" }, { resolve, alive })).toBeNull();
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("passes when the target is still the same live record", async () => {
+    expect(
+      await recheckGuardedSendTarget(rec, body, { resolve: async () => rec, alive }),
+    ).toBeNull();
+  });
+
+  it("rejects a target that exited while waiting on the lock", async () => {
+    const r = await recheckGuardedSendTarget(rec, body, {
+      resolve: async () => rec,
+      alive: () => false,
+    });
+    expect(r).toContain("exited");
+    const gone = await recheckGuardedSendTarget(rec, body, {
+      resolve: async () => {
+        throw new Error("no agent matches");
+      },
+      alive,
+    });
+    expect(gone).toContain("no longer live");
+  });
+
+  it("catches a target that exits during the paste-settle gap (second recheck)", async () => {
+    let calls = 0;
+    const deps = { resolve: async () => rec, alive: () => ++calls < 2 };
+    expect(await recheckGuardedSendTarget(rec, body, deps)).toBeNull(); // before the paste
+    expect(await recheckGuardedSendTarget(rec, body, deps)).toContain("exited"); // before Enter
+  });
+
+  it("rejects a target that changed while waiting on the lock", async () => {
+    expect(
+      await recheckGuardedSendTarget(rec, body, {
+        resolve: async () => ({ ...rec, pid: 3333 }),
+        alive,
+      }),
+    ).toContain("now resolves to pid 3333");
+    expect(
+      await recheckGuardedSendTarget(rec, body, {
+        resolve: async () => ({ ...rec, cli: "bash" }),
+        alive,
+      }),
+    ).toContain("expected cli codex");
   });
 });

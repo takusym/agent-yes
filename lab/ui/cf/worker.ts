@@ -17,16 +17,30 @@
 // HONEST server fails a cross-generation join closed; that pin is a UX/migration
 // aid only — the real confidentiality/integrity guarantees are client-enforced.
 
+import { feedback } from "./feedback";
 import { AUTH_PATH, authFetch, type AuthEnv } from "./auth";
+import { handleWebhookRoutes, type WebhooksEnv } from "./webhooks";
 
-export interface Env extends AuthEnv {
+import { signal } from "./device-signal";
+export { DeviceSignal } from "./device-signal";
+import { mcpRoute } from "./mcpRelay";
+import { turnRoute, type TurnEnv } from "./turn";
+export { McpRelay } from "./mcpRelay";
+
+export interface Env extends AuthEnv, WebhooksEnv, TurnEnv {
+  SLACK_FEEDBACK_BOT_TOKEN?: string;
+  SLACK_FEEDBACK_CHANNEL?: string;
+  DEVICE_SIGNAL: DurableObjectNamespace;
   ROOMS: DurableObjectNamespace;
   EXPOSURES: DurableObjectNamespace;
+  MCP_RELAY?: DurableObjectNamespace;
   ASSETS: Fetcher;
 }
 
 export { Exposure } from "./exposure";
+export { WebhookHub } from "./webhook-hub";
 import {
+  minVersion,
   onClose,
   onFrame,
   onHello,
@@ -173,6 +187,15 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
 
+    // Accounts use host-only cookies and trust only the canonical origin.
+    // Redirect the www alias before serving a console that cannot use auth.
+    if (url.hostname === "www.agent-yes.com") {
+      url.protocol = "https:";
+      url.hostname = "agent-yes.com";
+      url.port = "";
+      return Response.redirect(url.toString(), 308);
+    }
+
     // Route on the Host header (not url.hostname) so `wrangler dev` — where the
     // URL is always localhost — still resolves via a spoofed Host; in
     // production the two are identical.
@@ -191,11 +214,33 @@ export default {
     // The lab subdomain is served entirely out of the /lab asset directory.
     if (host === LAB_HOST) return labFetch(url, req, env);
 
+    if (url.pathname === "/api/feedback") {
+      if (
+        url.origin !== "https://agent-yes.com" &&
+        !["localhost", "127.0.0.1"].includes(url.hostname)
+      ) {
+        return new Response("Not found", { status: 404 });
+      }
+      return feedback(req, env);
+    }
+
+    // Remote MCP (issue #728): /mcp, its OAuth 2.1 endpoints, `ay share mcp login`'s
+    // device flow, and the relay socket `ay serve --mcp` dials. Canonical origin
+    // only; every route there needs a Google-signed-in account.
+    const mcp = await mcpRoute(req, env);
+    if (mcp) return mcp;
+
+    if (url.pathname === "/api/device-pair") return signal(req, env);
     if (url.pathname === AUTH_PATH || url.pathname.startsWith(`${AUTH_PATH}/`)) {
       return authFetch(req, env);
     }
 
+    const webhookResponse = await handleWebhookRoutes(req, env);
+    if (webhookResponse) return webhookResponse;
+
     if (url.pathname === "/health") return new Response("ok\n");
+
+    if (url.pathname.startsWith("/api/turn/")) return turnRoute(req, env);
 
     // Daemon leg of a port exposure: `ay expose` dials this on the apex (the id
     // rides the path). Reachable ONLY here — the DO trusts the /_daemon path,
@@ -236,8 +281,23 @@ export default {
   },
 };
 
+/**
+ * The room's settings. MIN_AY_VERSION: the oldest agent-yes a room admits
+ * (roomRouting.ts onHello), unset by default (every hello admitted). See the
+ * example in wrangler.jsonc.
+ */
+interface RoomEnv {
+  MIN_AY_VERSION?: unknown;
+}
+
+// Say once per isolate that a MIN_AY_VERSION which is not a version is ignored.
+let warnedMinVersion = false;
+
 export class Room {
-  constructor(private state: DurableObjectState) {
+  constructor(
+    private state: DurableObjectState,
+    private env: RoomEnv = {},
+  ) {
     // Answer the host's 20s keepalive ping from the runtime itself, so a ping on
     // a hibernated socket is pong'd WITHOUT waking the DO. Waking on every ping
     // would keep the DO out of hibernation and accrue billable duration — the
@@ -294,8 +354,20 @@ export class Room {
         mesh: await st.get<boolean>("mesh"),
         hostToken: await st.get<string>("hostToken"),
       };
-      const { effects, store } = onHello(ws, msg, stored, this.socks(), Date.now(), () =>
-        crypto.randomUUID(),
+      const min = this.env.MIN_AY_VERSION;
+      const configured = min != null && (typeof min !== "string" || min.trim() !== "");
+      if (configured && !minVersion(min) && !warnedMinVersion) {
+        warnedMinVersion = true;
+        console.warn("MIN_AY_VERSION is not a version; no minimum applies");
+      }
+      const { effects, store } = onHello(
+        ws,
+        msg,
+        stored,
+        this.socks(),
+        Date.now(),
+        () => crypto.randomUUID(),
+        min,
       );
       for (const [k, v] of Object.entries(store ?? {})) await st.put(k, v);
       return this.apply(effects);

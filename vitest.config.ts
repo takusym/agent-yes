@@ -92,6 +92,12 @@ export default defineConfig({
         // HTTP server and remote config — integration-test only (requires a
         // running server and network); unit coverage not meaningful here.
         "ts/serve.ts",
+        // `ay ext` hub server, CLI shell and landing HTML — exercised end-to-end
+        // by ext/e2e/run.ts (headless Chromium + real hub); the logic lives in
+        // ts/ext/envelope.ts and ts/ext/state.ts (covered).
+        "ts/ext/hub.ts",
+        "ts/ext/cmd.ts",
+        "ts/ext/landing.ts",
         // `ay callback` CLI + store IO — thin shell over callbackCore.ts (which
         // IS covered); the mint path needs a live agent record and daemon URL.
         "ts/callback.ts",
@@ -182,6 +188,29 @@ export default defineConfig({
         // reconcile helpers (acquireDaemonLock, daemonStatus, requestDaemonStop,
         // reconcileFromInboxes) ARE unit-tested in notifyDaemon.spec.ts.
         "ts/notifyDaemon.ts",
+        // The front door's proof (docs/front-door.md): the reference, its oracle
+        // and the fixture generator. Not product code and not shipped; the
+        // generator's --write path and the oracle's failure branches never run
+        // in a green suite. ts/ayScript.ts and ts/nativeMigration.ts stay in.
+        "ts/frontDoor/**",
+        // The end-to-end script of the proof: ts/tests/front-door-e2e.spec.ts
+        // imports failuresOf from it, which pulls the whole script into the
+        // report although it runs as a child process (not shipped either).
+        "tests/front-door/**",
+        // `ay box` engine-bound shells: the Docker CLI backend, the run
+        // orchestrator, the doctor's live probes and the setup/config TTY
+        // verbs all need a real container engine (and, for setup, a TTY).
+        // Their pure logic — run plan, docker argv, firewall/entrypoint
+        // generation, credential stripping/staging/watching, probes, prefs —
+        // lives in sibling modules that ARE unit-tested (ts/box/*.spec.ts);
+        // these are proven live with `ay box doctor` and a real boxed run.
+        "ts/box/dockerBackend.ts",
+        "ts/box/run.ts",
+        "ts/box/doctor.ts",
+        "ts/box/cmd.ts",
+        // `ay box` is POSIX-only for now (shell shim, /bin/sh janitor, Linux
+        // containers); it refuses to run on Windows and its specs skip there.
+        ...(process.platform === "win32" ? ["ts/box/**"] : []),
       ],
       thresholds: {
         lines: 90,

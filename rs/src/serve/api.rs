@@ -8,6 +8,7 @@
 // <cwd>/.agent-yes/<pid>.raw.log, and the per-pid stdin FIFOs.
 use crate::pid_store::{is_process_alive, PidRecord};
 use crate::serve::host_stats;
+use crate::serve::log_cache::{LogCache, Version};
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -72,23 +73,12 @@ fn global_dir() -> PathBuf {
 
 /// Load or mint the serve API bearer token — same file the TS daemon uses
 /// (`~/.agent-yes/.serve-token`), so links/tokens stay interchangeable.
+pub fn token_path() -> PathBuf {
+    global_dir().join(".serve-token")
+}
+
 pub fn load_or_create_token() -> std::io::Result<String> {
-    let path = global_dir().join(".serve-token");
-    if let Ok(t) = std::fs::read_to_string(&path) {
-        let t = t.trim().to_string();
-        if !t.is_empty() {
-            return Ok(t);
-        }
-    }
-    let token = crate::serve::e2e::random_hex(24);
-    std::fs::create_dir_all(global_dir())?;
-    std::fs::write(&path, &token)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(token)
+    super::token::load_or_create(&token_path())
 }
 
 // ---- pids.jsonl -------------------------------------------------------------
@@ -148,12 +138,20 @@ fn last_stdin_at(pid: u32) -> Option<i64> {
     std::fs::read_to_string(p).ok()?.trim().parse().ok()
 }
 
+/// Last AUTOMATED delivered input (`activity/<pid>.input`) — idle-clock only;
+/// never feeds the typing badge.
+fn last_input_at(pid: u32) -> Option<i64> {
+    let p = global_dir().join("activity").join(format!("{pid}.input"));
+    std::fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
 // ---- log-derived metadata (title / status_text), same logic as ts/serve.ts ----
 
-type MetaCache = std::sync::Mutex<std::collections::HashMap<String, (u64, i64, Option<String>)>>;
-static TITLE_CACHE: once_cell::sync::Lazy<MetaCache> = once_cell::sync::Lazy::new(Default::default);
-static STATUS_CACHE: once_cell::sync::Lazy<MetaCache> =
-    once_cell::sync::Lazy::new(Default::default);
+// Every cache below is keyed by log path and holds one (size, mtime) version
+// of that log (see serve/log_cache.rs, which also drops the entries of agents
+// nobody lists any more).
+static TITLE_CACHE: LogCache<Option<String>> = LogCache::new();
+static STATUS_CACHE: LogCache<Option<String>> = LogCache::new();
 
 fn read_file_tail(path: &str, max: u64) -> std::io::Result<(u64, i64, Vec<u8>)> {
     let mut f = std::fs::File::open(path)?;
@@ -182,20 +180,6 @@ fn file_version(path: &str) -> Option<(u64, i64)> {
     Some((meta.len(), mtime))
 }
 
-fn cache_get(cache: &MetaCache, key: &str, size: u64, mtime: i64) -> Option<Option<String>> {
-    let map = cache.lock().ok()?;
-    match map.get(key) {
-        Some((s, m, v)) if *s == size && *m == mtime => Some(v.clone()),
-        _ => None,
-    }
-}
-
-fn cache_put(cache: &MetaCache, key: &str, size: u64, mtime: i64, v: Option<String>) {
-    if let Ok(mut map) = cache.lock() {
-        map.insert(key.to_string(), (size, mtime, v));
-    }
-}
-
 fn strip_control(s: &str) -> String {
     s.chars()
         .filter(|c| {
@@ -214,8 +198,8 @@ fn log_title(log_file: Option<&str>) -> Option<String> {
     // before the 64 KB tail read turns a hit into one stat instead of one stat
     // plus 64 KB of I/O. Over a fleet-sized list that is the difference between
     // megabytes and nothing per poll tick. Same shape as log_tasks/log_badges.
-    let (size, mtime) = file_version(log_file)?;
-    if let Some(hit) = cache_get(&TITLE_CACHE, log_file, size, mtime) {
+    let version = file_version(log_file)?;
+    if let Some(hit) = TITLE_CACHE.get(log_file, version) {
         return hit;
     }
     let (size, mtime, buf) = read_file_tail(log_file, 65_536).ok()?;
@@ -234,7 +218,7 @@ fn log_title(log_file: Option<&str>) -> Option<String> {
             title = Some(capped);
         }
     }
-    cache_put(&TITLE_CACHE, log_file, size, mtime, title.clone());
+    TITLE_CACHE.put(log_file, (size, mtime), title.clone());
     title
 }
 
@@ -276,128 +260,76 @@ fn parse_status_text(lines: &[String]) -> Option<String> {
     None
 }
 
-/// Rendered-screen status text (ts/serve.ts logStatusText): replay the last
-/// 32KB of raw PTY bytes through a terminal emulator at the TS fallback
-/// geometry (200x50) and parse the spinner line from the last 40 rows.
-/// Cached per (size, mtime) so the 1s subscribe tick stays cheap.
+/// Byte window and row count of the rendered screen tail that status_text,
+/// badges and needs_input all read (ts/serve.ts logStatusText renders the
+/// last 32KB at the TS fallback geometry, 200x50, and parses its last 40 rows).
+const SCREEN_TAIL_BYTES: u64 = 32_768;
+const SCREEN_TAIL_ROWS: usize = 40;
+
+/// The last `SCREEN_TAIL_ROWS` rendered rows of a log, one render per log
+/// version. status_text, badges and needs_input each used to replay the same
+/// 32KB window on their own, so an active agent cost three replays per tick.
+static SCREEN_CACHE: LogCache<std::sync::Arc<Vec<String>>> = LogCache::new();
+
+/// Also returns the log version the rows were rendered from, which is newer
+/// than `version` when the log grew in between.
+fn screen_tail(log_file: &str, version: Version) -> Option<(Version, std::sync::Arc<Vec<String>>)> {
+    if let Some(hit) = SCREEN_CACHE.get(log_file, version) {
+        return Some((version, hit));
+    }
+    let (size, mtime, lines) = render_tail_lines(log_file, SCREEN_TAIL_BYTES, SCREEN_TAIL_ROWS)?;
+    let lines = std::sync::Arc::new(lines);
+    SCREEN_CACHE.put(log_file, (size, mtime), lines.clone());
+    Some(((size, mtime), lines))
+}
+
+/// Rendered-screen status text (ts/serve.ts logStatusText): the spinner line
+/// in the last rows of the rendered log tail. Cached per (size, mtime) so the
+/// subscribe tick stays cheap.
 fn log_status_text(log_file: Option<&str>) -> Option<String> {
     let log_file = log_file?;
     // stat-then-read, see log_title.
-    let (size, mtime) = file_version(log_file)?;
-    if let Some(hit) = cache_get(&STATUS_CACHE, log_file, size, mtime) {
+    let version = file_version(log_file)?;
+    if let Some(hit) = STATUS_CACHE.get(log_file, version) {
         return hit;
     }
-    let (size, mtime, buf) = read_file_tail(log_file, 32_768).ok()?;
-    let mut vt = crate::vterm::VTermProxy::new(50, 200);
-    vt.process(&buf);
-    let rendered = if vt.alternate_screen() {
-        vt.contents()
-    } else {
-        vt.dump_scrollback()
-    };
-    let lines: Vec<String> = rendered.lines().map(|l| l.trim_end().to_string()).collect();
-    let tail_start = lines.len().saturating_sub(40);
-    let status = parse_status_text(&lines[tail_start..]);
-    cache_put(&STATUS_CACHE, log_file, size, mtime, status.clone());
+    let (version, lines) = screen_tail(log_file, version)?;
+    let status = parse_status_text(&lines);
+    STATUS_CACHE.put(log_file, version, status.clone());
     status
 }
 
 /// Render the last `n` rows of a raw PTY log tail (ts/subcommands.ts
-/// renderLogTailLines). `max` bounds the byte window: 32KB for screen-state
-/// questions, more for the todo block, which later output often pushes up.
+/// renderLogTailLines); `n == 0` keeps every row. `max` bounds the byte
+/// window: 32KB for screen-state questions, more for the todo block, which
+/// later output often pushes up.
 fn render_tail_lines(log_file: &str, max: u64, n: usize) -> Option<(u64, i64, Vec<String>)> {
     let (size, mtime, buf) = read_file_tail(log_file, max).ok()?;
     if size == 0 {
         return None;
     }
-    let mut vt = crate::vterm::VTermProxy::new(50, 200);
-    vt.process(&buf);
-    let rendered = if vt.alternate_screen() {
-        vt.contents()
-    } else {
-        vt.dump_scrollback()
-    };
-    let mut lines: Vec<String> = rendered.lines().map(|l| l.trim_end().to_string()).collect();
+    let mut lines = crate::vterm::render_text(&buf, 50, 200);
     if n > 0 && lines.len() > n {
         lines.drain(..lines.len() - n);
     }
     Some((size, mtime, lines))
 }
 
-/// (size, mtime)-keyed cache for the JSON-valued derived fields, same
+/// (size, mtime)-keyed caches for the JSON-valued derived fields, same
 /// invalidation rule as TITLE_CACHE: recompute only when the log grew, so the
-/// 1s subscribe tick over a big fleet doesn't re-render every screen.
-type JsonCache = std::sync::Mutex<std::collections::HashMap<String, (u64, i64, Value)>>;
-static TASKS_CACHE: once_cell::sync::Lazy<JsonCache> = once_cell::sync::Lazy::new(Default::default);
-static BADGE_CACHE: once_cell::sync::Lazy<JsonCache> = once_cell::sync::Lazy::new(Default::default);
-static NI_CACHE: once_cell::sync::Lazy<JsonCache> = once_cell::sync::Lazy::new(Default::default);
-
-fn json_cached(
-    cache: &JsonCache,
-    key: &str,
-    size: u64,
-    mtime: i64,
-    compute: impl FnOnce() -> Value,
-) -> Value {
-    if let Ok(map) = cache.lock() {
-        if let Some((s, m, v)) = map.get(key) {
-            if *s == size && *m == mtime {
-                return v.clone();
-            }
-        }
-    }
-    let v = compute();
-    if let Ok(mut map) = cache.lock() {
-        map.insert(key.to_string(), (size, mtime, v.clone()));
-    }
-    v
-}
-
-fn json_cache_get(cache: &JsonCache, key: &str, size: u64, mtime: i64) -> Option<Value> {
-    let map = cache.lock().ok()?;
-    match map.get(key) {
-        Some((s, m, v)) if *s == size && *m == mtime => Some(v.clone()),
-        _ => None,
-    }
-}
-
-/// When `log_tasks` last recomputed, per log file. Separate from `TASKS_CACHE`
-/// so the cache's `(size, mtime)` contract — and the shared `json_cached`
-/// helper — stay exactly as they are.
-type StampMap = std::sync::Mutex<std::collections::HashMap<String, i64>>;
-static TASKS_STAMP: once_cell::sync::Lazy<StampMap> = once_cell::sync::Lazy::new(Default::default);
-
-/// The previously computed task count, if it was computed recently enough to
-/// keep serving. `None` means "recompute now", which is also what an entry with
-/// no recorded stamp gets — a first call always computes.
-fn tasks_recent_enough(log_file: &str) -> Option<Value> {
-    let fresh = TASKS_STAMP
-        .lock()
-        .ok()?
-        .get(log_file)
-        .is_some_and(|at| now_ms() - *at < TASKS_MAX_STALE_MS);
-    if !fresh {
-        return None;
-    }
-    // Any stored value under this key, whatever (size, mtime) produced it.
-    let map = TASKS_CACHE.lock().ok()?;
-    map.get(log_file).map(|(_, _, v)| v.clone())
-}
-
-fn stamp_tasks(log_file: &str) {
-    if let Ok(mut m) = TASKS_STAMP.lock() {
-        m.insert(log_file.to_string(), now_ms());
-    }
-}
+/// subscribe tick over a big fleet doesn't re-render every screen.
+static BADGE_CACHE: LogCache<Vec<String>> = LogCache::new();
+static NI_CACHE: LogCache<Value> = LogCache::new();
+/// The task count, and when it was computed (see TASKS_MAX_STALE_MS).
+static TASKS_CACHE: LogCache<(Value, i64)> = LogCache::new();
 
 /// Longest a task count may be served after the log has already moved on.
 ///
 /// The `(size, mtime)` key alone is the right invalidation rule for the cheap
 /// derived fields, but it has a pathology on the expensive one: an ACTIVE agent
 /// appends every tick, so its key changes every tick and `log_tasks` — the
-/// heaviest item in `with_meta`, a 256KB terminal replay plus a scrollback dump
-/// bounded only by the emulator's 10k-row history — recomputes on every poll,
-/// for every viewer.
+/// heaviest item in `with_meta`, a 256KB terminal replay whose text can run to
+/// the emulator's 10k-row history — recomputes on every poll, for every viewer.
 ///
 /// Task counts do not move at that rate. They change when a task transitions,
 /// not when a character is printed, so serving a slightly stale count between
@@ -413,46 +345,45 @@ fn log_tasks(log_file: Option<&str>) -> Value {
     let Some(log_file) = log_file else {
         return Value::Null;
     };
-    let Some((size, mtime)) = file_version(log_file) else {
+    let Some(version) = file_version(log_file) else {
         return Value::Null;
     };
-    if let Some(v) = json_cache_get(&TASKS_CACHE, log_file, size, mtime) {
+    if let Some((v, _)) = TASKS_CACHE.get(log_file, version) {
         return v;
     }
-    // Key miss, i.e. the log grew. Recompute at most every TASKS_MAX_STALE_MS.
-    if let Some(v) = tasks_recent_enough(log_file) {
-        return v;
+    // Key miss, i.e. the log grew. Recompute at most every TASKS_MAX_STALE_MS,
+    // timed from the last real render rather than from the last call.
+    if let Some((v, at)) = TASKS_CACHE.get_any(log_file) {
+        if now_ms() - at < TASKS_MAX_STALE_MS {
+            return v;
+        }
     }
     let Some((size, mtime, lines)) = render_tail_lines(log_file, 256 * 1024, 0) else {
         return Value::Null;
     };
-    // Stamped on the compute path only, so the staleness clock measures time
-    // between real renders rather than time between calls.
-    stamp_tasks(log_file);
-    json_cached(&TASKS_CACHE, log_file, size, mtime, || {
-        crate::serve::meta::parse_task_counts(&lines)
-            .map(|t| json!({ "done": t.done, "total": t.total }))
-            .unwrap_or(Value::Null)
-    })
+    let v = crate::serve::meta::parse_task_counts(&lines)
+        .map(|t| json!({ "done": t.done, "total": t.total }))
+        .unwrap_or(Value::Null);
+    TASKS_CACHE.put(log_file, (size, mtime), (v.clone(), now_ms()));
+    v
 }
 
 fn log_badges(log_file: Option<&str>) -> Vec<String> {
     let Some(log_file) = log_file else {
         return vec![];
     };
-    let Some((size, mtime)) = file_version(log_file) else {
+    let Some(version) = file_version(log_file) else {
         return vec![];
     };
-    if let Some(v) = json_cache_get(&BADGE_CACHE, log_file, size, mtime) {
-        return serde_json::from_value(v).unwrap_or_default();
+    if let Some(v) = BADGE_CACHE.get(log_file, version) {
+        return v;
     }
-    let Some((size, mtime, lines)) = render_tail_lines(log_file, 32_768, 40) else {
+    let Some((version, lines)) = screen_tail(log_file, version) else {
         return vec![];
     };
-    let v = json_cached(&BADGE_CACHE, log_file, size, mtime, || {
-        json!(crate::serve::meta::match_badges(&lines))
-    });
-    serde_json::from_value(v).unwrap_or_default()
+    let badges = crate::serve::meta::match_badges(&lines);
+    BADGE_CACHE.put(log_file, version, badges.clone());
+    badges
 }
 
 /// The CLI's needsInput/working patterns, compiled once per CLI name. Falls
@@ -482,20 +413,20 @@ fn log_needs_input(log_file: Option<&str>, cli: &str) -> Value {
     if pats.0.is_empty() {
         return Value::Null;
     }
-    let Some((size, mtime)) = file_version(log_file) else {
+    let Some(version) = file_version(log_file) else {
         return Value::Null;
     };
-    if let Some(v) = json_cache_get(&NI_CACHE, log_file, size, mtime) {
+    if let Some(v) = NI_CACHE.get(log_file, version) {
         return v;
     }
-    let Some((size, mtime, lines)) = render_tail_lines(log_file, 32_768, 40) else {
+    let Some((version, lines)) = screen_tail(log_file, version) else {
         return Value::Null;
     };
-    json_cached(&NI_CACHE, log_file, size, mtime, || {
-        crate::serve::meta::classify_needs_input(&lines, &pats.0, &pats.1)
-            .map(Value::String)
-            .unwrap_or(Value::Null)
-    })
+    let v = crate::serve::meta::classify_needs_input(&lines, &pats.0, &pats.1)
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    NI_CACHE.put(log_file, version, v.clone());
+    v
 }
 
 /// Git snapshot for the list — served ONLY from cache. A miss returns the stale
@@ -511,12 +442,10 @@ fn log_needs_input(log_file: Option<&str>, cli: &str) -> Value {
 /// status cache by ROOT — as the TS daemon does — collapses the N agents that
 /// share a worktree into ONE `git status` instead of N racing forks.
 fn git_root(cwd: &str) -> Option<String> {
-    type Cell = std::sync::Mutex<std::collections::HashMap<String, Option<String>>>;
-    static ROOTS: once_cell::sync::Lazy<Cell> = once_cell::sync::Lazy::new(Default::default);
-    if let Ok(map) = ROOTS.lock() {
-        if let Some(v) = map.get(cwd) {
-            return v.clone();
-        }
+    // Version-less: a cwd's root never changes, only idle cwds are dropped.
+    static ROOTS: LogCache<Option<String>> = LogCache::new();
+    if let Some(v) = ROOTS.get(cwd, (0, 0)) {
+        return v;
     }
     let root = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -526,9 +455,7 @@ fn git_root(cwd: &str) -> Option<String> {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
-    if let Ok(mut map) = ROOTS.lock() {
-        map.insert(cwd.to_string(), root.clone());
-    }
+    ROOTS.put(cwd, (0, 0), root.clone());
     root
 }
 
@@ -539,8 +466,8 @@ fn git_status(cwd: Option<&str>) -> Value {
     }; // not a repo
     let cwd = cwd.as_str();
     const GIT_TTL_MS: i64 = 10_000;
-    type Cell = std::sync::Mutex<std::collections::HashMap<String, (i64, Value)>>;
-    static CACHE: once_cell::sync::Lazy<Cell> = once_cell::sync::Lazy::new(Default::default);
+    // (when it was taken, snapshot) per repo root.
+    static CACHE: LogCache<(i64, Value)> = LogCache::new();
     // Repo roots already being refreshed, so N agents sharing a root fork once.
     type Flight = std::sync::Mutex<std::collections::HashSet<String>>;
     static INFLIGHT: once_cell::sync::Lazy<Flight> = once_cell::sync::Lazy::new(Default::default);
@@ -548,11 +475,9 @@ fn git_status(cwd: Option<&str>) -> Value {
     let now = now_ms();
     let mut stale = Value::Null;
     let mut fresh = false;
-    if let Ok(map) = CACHE.lock() {
-        if let Some((ts, v)) = map.get(cwd) {
-            stale = v.clone();
-            fresh = now - *ts < GIT_TTL_MS;
-        }
+    if let Some((ts, v)) = CACHE.get_any(cwd) {
+        stale = v;
+        fresh = now - ts < GIT_TTL_MS;
     }
     if fresh {
         return stale;
@@ -576,9 +501,7 @@ fn git_status(cwd: Option<&str>) -> Value {
                 // Not a repo / git missing: null, same as the TS daemon.
                 _ => Value::Null,
             };
-            if let Ok(mut map) = CACHE.lock() {
-                map.insert(cwd.clone(), (now_ms(), v));
-            }
+            CACHE.put(&cwd, (0, 0), (now_ms(), v));
             if let Ok(mut s) = INFLIGHT.lock() {
                 s.remove(&cwd);
             }
@@ -591,12 +514,30 @@ fn git_status(cwd: Option<&str>) -> Value {
 fn with_meta(r: &PidRecord) -> Value {
     let alive = is_process_alive(r.pid);
     let exited = r.status == "exited" || !alive;
-    let last_active = r.log_file.as_deref().and_then(file_mtime_ms);
+    let is_stream = crate::stream::state::is_stream_record(r);
+    let stream_snap = if is_stream {
+        Some(crate::stream::state::read_stream_snapshot(r))
+    } else {
+        None
+    };
+    let last_active = if is_stream {
+        let ep = crate::stream::state::event_file_for(r.log_file.as_deref(), &r.cwd, r.pid);
+        ep.to_str()
+            .and_then(file_mtime_ms)
+            .or_else(|| r.log_file.as_deref().and_then(file_mtime_ms))
+    } else {
+        r.log_file.as_deref().and_then(file_mtime_ms)
+    };
     // "Waiting on you": alive, and parked on a menu it didn't auto-resolve.
     // Skipped when unresponsive — the Rust wedge signal (`stuck`) wins, which
     // is the same precedence deriveLiveState uses in `ay ls`.
     let question = if exited || r.unresponsive {
         Value::Null
+    } else if let Some(ref snap) = stream_snap {
+        snap.question
+            .as_ref()
+            .map(|q| json!(q))
+            .unwrap_or(Value::Null)
     } else {
         log_needs_input(r.log_file.as_deref(), &r.cli)
     };
@@ -604,6 +545,13 @@ fn with_meta(r: &PidRecord) -> Value {
         "exited"
     } else if r.unresponsive {
         "stuck"
+    } else if let Some(ref snap) = stream_snap {
+        match snap.state.as_str() {
+            "idle" => "idle",
+            "needs_input" => "needs_input",
+            "stuck" => "stuck",
+            _ => "active",
+        }
     } else if !question.is_null() {
         "needs_input"
     } else if last_active
@@ -620,15 +568,34 @@ fn with_meta(r: &PidRecord) -> Value {
         crate::workdir_sampler::resolve_workdir(r.pid, &r.cwd, r.agent_id.as_deref());
     let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
     let o = v.as_object_mut().unwrap();
+    if is_stream {
+        o.insert("mode".into(), json!("stream"));
+    }
     o.insert("status".into(), json!(status));
     o.insert("workdir_source".into(), json!(workdir_source));
     o.insert("workdir_at".into(), json!(workdir_at));
+    if let Some(ref snap) = stream_snap {
+        if let Some(cost) = snap.cost_usd {
+            o.insert("cost_usd".into(), json!(cost));
+        }
+        if let Some(ref pr) = snap.pending_req {
+            o.insert("pending_req".into(), json!(pr));
+        }
+        if let Some(ref m) = snap.model {
+            o.insert("stream_model".into(), json!(m));
+        }
+    }
     // Same sources as the TS daemon: OSC title + rendered-screen spinner line.
     o.insert("title".into(), json!(log_title(r.log_file.as_deref())));
     o.insert(
         "status_text".into(),
         if exited {
             Value::Null
+        } else if let Some(ref snap) = stream_snap {
+            snap.model
+                .as_ref()
+                .map(|m| json!(format!("stream · {m}")))
+                .unwrap_or(Value::Null)
         } else {
             json!(log_status_text(r.log_file.as_deref()))
         },
@@ -666,16 +633,108 @@ fn with_meta(r: &PidRecord) -> Value {
         },
     );
     // TS falls back to started_at when there's no log yet (freshly spawned).
-    o.insert(
-        "last_active_at".into(),
-        json!(last_active.unwrap_or(r.started_at)),
+    // Include terminal keystroke / stdin activity so remote `/api/ls` rows
+    // agree with local `ay ls`'s IDLE clock.
+    let stdin_at = last_stdin_at(r.pid);
+    let effective_last_active = crate::cli_read::pick_last_active(
+        r.started_at,
+        &[last_active, stdin_at, last_input_at(r.pid)],
     );
-    o.insert("last_stdin_at".into(), json!(last_stdin_at(r.pid)));
+    o.insert("last_active_at".into(), json!(effective_last_active));
+    // Output-only mtime, so status snapshots' `log_mtime_ms` is not bumped by stdin.
+    o.insert("last_output_at".into(), json!(last_active));
+    // Server clock at observation, so clients with a skewed clock can measure
+    // idle time against this host's own time.
+    o.insert("observed_at".into(), json!(crate::cli_read::now_ms()));
+    // Newest delivered input of either kind (human `.stdin`, automated `.input`), so the
+    // console's most-recently-fed sort and input flash see automated sends too.
+    // `is_user_typing` stays `.stdin`-only.
+    let newest_input_at = [stdin_at, last_input_at(r.pid)].into_iter().flatten().max();
+    o.insert("last_stdin_at".into(), json!(newest_input_at));
     // Per-agent resource window (CPU-seconds/RSS/procs) from the background
     // sampler. Null until the sampler's first pass lands; the console degrades
     // to a transparent backdrop.
     o.insert("res".into(), res_field(r.pid));
     v
+}
+
+/// GET /api/status/<kw>: the same snapshot shape `ay status` prints locally
+/// (ts/subcommands.ts snapshotStatus), derived from the /api/ls row so the two
+/// routes can never disagree about an agent's state.
+fn status_json(r: &PidRecord) -> Value {
+    let meta = with_meta(r);
+    let state = match meta
+        .get("status")
+        .and_then(|s| s.as_str())
+        .unwrap_or("idle")
+    {
+        "exited" => "stopped",
+        s => s,
+    };
+    let log_mtime = if state == "stopped" {
+        None
+    } else {
+        r.log_file.as_deref().and_then(file_mtime_ms)
+    };
+    let note = crate::serve::discover::notes(&global_dir())
+        .get(r.pid.to_string())
+        .cloned()
+        .unwrap_or(Value::Null);
+    json!({
+        "pid": r.pid,
+        "agent_id": r.agent_id,
+        "cli": r.cli,
+        "cwd": r.cwd,
+        "workdir": r.cwd,
+        "workdir_source": "spawn",
+        "state": state,
+        "activity": meta.get("status_text").cloned().unwrap_or(Value::Null),
+        "question": meta.get("question").cloned().unwrap_or(Value::Null),
+        "note": note,
+        "log_mtime_ms": log_mtime,
+        "started_at": r.started_at,
+        "age_ms": now_ms() - r.started_at,
+        "exit_code": r.exit_code,
+        "exit_reason": r.exit_reason,
+        "log_file": r.log_file,
+    })
+}
+
+/// Byte window `/api/read` replays. The TS daemon renders the whole log; a
+/// bound keeps one read of a huge log from pinning the daemon.
+const READ_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// GET /api/read/<kw>?mode=cat|tail|head&n=N: the rendered screen text, sliced
+/// like ts/subcommands.ts renderRawLog. Replayed at the agent's real PTY size
+/// when known, so wrapped lines don't duplicate.
+fn read_text(kw: &str, mode: &str, n: usize) -> Result<String, String> {
+    let r = resolve_one(kw)?;
+    let log = r
+        .log_file
+        .clone()
+        .ok_or_else(|| format!("pid {}: no log_file", r.pid))?;
+    let (_, _, buf) =
+        read_file_tail(&log, READ_MAX_BYTES).map_err(|e| format!("pid {}: {e}", r.pid))?;
+    let (cols, rows) = crate::serve::nego::read_ptysize(r.pid).unwrap_or((200, 50));
+    let lines = crate::vterm::render_text(
+        &buf,
+        rows.min(u16::MAX as u32) as u16,
+        cols.min(u16::MAX as u32) as u16,
+    );
+    Ok(slice_lines(&lines, mode, n))
+}
+
+fn slice_lines<S: AsRef<str>>(rendered: &[S], mode: &str, n: usize) -> String {
+    let mut lines: Vec<&str> = rendered.iter().map(|l| l.as_ref().trim_end()).collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let picked: &[&str] = match mode {
+        "cat" => &lines,
+        "head" => &lines[..n.min(lines.len())],
+        _ => &lines[lines.len().saturating_sub(n)..],
+    };
+    picked.join("\n")
 }
 
 fn matches_keyword(r: &PidRecord, kw: &str) -> bool {
@@ -726,10 +785,12 @@ fn matches_keyword(r: &PidRecord, kw: &str) -> bool {
 }
 
 fn resolve_one(kw: &str) -> Result<PidRecord, String> {
-    let mut recs: Vec<PidRecord> = read_records()
-        .into_iter()
-        .filter(|r| matches_keyword(r, kw))
-        .collect();
+    pick_one(read_records(), kw)
+}
+
+/// The selection half of `resolve_one`, over an explicit record list.
+fn pick_one(all: Vec<PidRecord>, kw: &str) -> Result<PidRecord, String> {
+    let mut recs: Vec<PidRecord> = all.into_iter().filter(|r| matches_keyword(r, kw)).collect();
     recs.sort_by_key(|r| -r.started_at);
     // Exact identity beats everything: when the keyword IS a record's pid, that
     // record wins even if an all-digit agent_id prefix also matched (parity with
@@ -739,6 +800,19 @@ fn resolve_one(kw: &str) -> Result<PidRecord, String> {
         if by_pid.len() == 1 {
             return Ok(by_pid[0].clone());
         }
+    }
+    // ...and so does a unique full agent_id: `abcdef123456` must not lose to a
+    // newer `abcdef1234567890` that merely shares the prefix.
+    let by_id: Vec<&PidRecord> = recs
+        .iter()
+        .filter(|r| {
+            r.agent_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(kw))
+        })
+        .collect();
+    if by_id.len() == 1 {
+        return Ok(by_id[0].clone());
     }
     // prefer a living agent over exited ones
     if let Some(r) = recs
@@ -877,6 +951,19 @@ fn sse_frame(payload: &Value) -> Vec<u8> {
     format!("data: {}\n\n", payload).into_bytes()
 }
 
+/// Change-detection key for `/api/ls/subscribe`: the row minus `observed_at`, which is
+/// restamped on every poll. The emitted payload keeps `observed_at`.
+fn ls_row_change_key(row: &Value) -> String {
+    match row {
+        Value::Object(o) => {
+            let mut o = o.clone();
+            o.remove("observed_at");
+            Value::Object(o).to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 fn spawn_ls_subscribe(all: bool, active: bool, keyword: String) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -893,7 +980,7 @@ fn spawn_ls_subscribe(all: bool, active: bool, keyword: String) -> mpsc::Receive
             for e in &entries {
                 let pid = e.get("pid").and_then(|p| p.as_i64()).unwrap_or(0);
                 seen.insert(pid);
-                let ser = e.to_string();
+                let ser = ls_row_change_key(e);
                 if known.get(&pid) != Some(&ser) {
                     known.insert(pid, ser);
                     upsert.push(e.clone());
@@ -933,14 +1020,131 @@ fn spawn_ls_subscribe(all: bool, active: bool, keyword: String) -> mpsc::Receive
     rx
 }
 
-// `pid` only feeds the unix live-output subscription below.
-#[cfg_attr(not(unix), allow(unused_variables))]
+/// SSE stream of normalized `AyEvent` JSON objects from `<base>.events.jsonl`.
+/// Replays the trailing 256 KiB of committed events, then tails newly appended lines.
+fn spawn_events(events_path: PathBuf) -> mpsc::Receiver<Vec<u8>> {
+    const EVENTS_SNAPSHOT_BYTES: u64 = 256 * 1024;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(128);
+    tokio::spawn(async move {
+        let mut offset: u64 = 0;
+        let mut pending = String::new();
+
+        // Initial snapshot replay
+        let init = tokio::task::spawn_blocking({
+            let path = events_path.clone();
+            move || -> std::io::Result<(u64, Vec<Value>)> {
+                let mut f = std::fs::File::open(&path)?;
+                let size = f.metadata()?.len();
+                let start = size.saturating_sub(EVENTS_SNAPSHOT_BYTES);
+                if start > 0 {
+                    f.seek(SeekFrom::Start(start))?;
+                }
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf)?;
+                let raw_len = buf.len();
+                let mut text = String::from_utf8_lossy(&buf).into_owned();
+                let mut skipped = 0usize;
+                if start > 0 {
+                    if let Some(nl) = text.find('\n') {
+                        skipped = nl + 1;
+                        text = text[skipped..].to_string();
+                    } else {
+                        return Ok((start + raw_len as u64, Vec::new()));
+                    }
+                }
+                let committed_end = text.rfind('\n').map(|i| i + 1).unwrap_or(0);
+                let mut vals = Vec::new();
+                for line in text[..committed_end].split('\n') {
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(t) {
+                        vals.push(v);
+                    }
+                }
+                Ok((start + (skipped + committed_end) as u64, vals))
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+
+        if let Ok((next_off, vals)) = init {
+            offset = next_off;
+            for v in vals {
+                if tx.send(sse_frame(&v)).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        let mut tick = tokio::time::interval(Duration::from_millis(TAIL_FALLBACK_MS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pings = {
+            let period = Duration::from_millis(SSE_PING_MS);
+            let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            timer
+        };
+
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let path = events_path.clone();
+                    let cur = offset;
+                    let read = tokio::task::spawn_blocking(move || -> std::io::Result<(u64, Vec<u8>)> {
+                        let mut f = std::fs::File::open(&path)?;
+                        let size = f.metadata()?.len();
+                        let start = if size < cur { 0 } else { cur };
+                        if size == start {
+                            return Ok((start, Vec::new()));
+                        }
+                        f.seek(SeekFrom::Start(start))?;
+                        let to_read = (size - start).min(256 * 1024) as usize;
+                        let mut buf = vec![0u8; to_read];
+                        let n = f.read(&mut buf)?;
+                        buf.truncate(n);
+                        Ok((start + n as u64, buf))
+                    }).await;
+                    if let Ok(Ok((new_off, buf))) = read {
+                        if new_off < offset {
+                            pending.clear();
+                        }
+                        offset = new_off;
+                        if !buf.is_empty() {
+                            pending.push_str(&String::from_utf8_lossy(&buf));
+                            while let Some(nl) = pending.find('\n') {
+                                let line = pending[..nl].trim().to_string();
+                                pending.drain(..=nl);
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                                    if tx.send(sse_frame(&v)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = pings.tick() => {
+                    if tx.send(b": ping\n\n".to_vec()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
 fn spawn_tail(pid: u32, log_file: String, raw: bool) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
-        #[cfg(unix)]
         let mut live = crate::live_output::subscribe(pid);
         let mut offset: u64 = 0;
+        let mut reader = LogReader::new(log_file.clone());
         // snapshot: last 64KB of the file
         let snapshot = tokio::task::spawn_blocking({
             let log_file = log_file.clone();
@@ -968,16 +1172,16 @@ fn spawn_tail(pid: u32, log_file: String, raw: bool) -> mpsc::Receiver<Vec<u8>> 
                 // no log yet — start at 0 and stream once it appears
             }
         }
-        #[cfg(not(unix))]
-        let mut last_ping = std::time::Instant::now();
-        #[cfg(unix)]
         let mut durable_tick = tokio::time::interval(Duration::from_millis(TAIL_FALLBACK_MS));
-        #[cfg(unix)]
         durable_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        #[cfg(unix)]
         durable_tick.tick().await; // the snapshot already caught up to EOF
+        let mut pings = {
+            let period = Duration::from_millis(SSE_PING_MS);
+            let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            timer
+        };
         loop {
-            #[cfg(unix)]
             tokio::select! {
                 item = live.recv() => {
                     let chunk = match item {
@@ -986,9 +1190,7 @@ fn spawn_tail(pid: u32, log_file: String, raw: bool) -> mpsc::Receiver<Vec<u8>> 
                             // The bounded in-memory queue overflowed. Recover every
                             // missed byte from the durable log before accepting more
                             // datagrams, rather than silently jumping the offset.
-                            let path = log_file.clone();
-                            let read = tokio::task::spawn_blocking(move || read_log_range(&path, offset, None)).await;
-                            if let Ok(Ok((size, buf))) = read {
+                            if let Ok((size, buf)) = reader.read_blocking(offset, None).await {
                                 offset = size;
                                 if !buf.is_empty() {
                                     let text = decode_log(&buf, raw);
@@ -1000,6 +1202,9 @@ fn spawn_tail(pid: u32, log_file: String, raw: bool) -> mpsc::Receiver<Vec<u8>> 
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     };
+                    // A doorbell ring has no data, so `start` is past `offset` and
+                    // the gap branch below reads the new bytes from the log.
+                    let is_ring = chunk.data.is_empty();
                     let start = chunk.end_offset.saturating_sub(chunk.data.len() as u64);
                     if chunk.end_offset < offset {
                         // Usually this is a queued pre-snapshot datagram. Only a
@@ -1010,6 +1215,7 @@ fn spawn_tail(pid: u32, log_file: String, raw: bool) -> mpsc::Receiver<Vec<u8>> 
                         }).await.ok().and_then(Result::ok).unwrap_or(false);
                         if compacted {
                             offset = chunk.end_offset;
+                            if is_ring { continue; }
                             let text = decode_log(&chunk.data, raw);
                             let skip = !raw && text.trim().is_empty();
                             if !skip && tx.send(sse_frame(&json!(text))).await.is_err() { return; }
@@ -1023,10 +1229,8 @@ fn spawn_tail(pid: u32, log_file: String, raw: bool) -> mpsc::Receiver<Vec<u8>> 
                         // Datagram loss or broadcast lag between otherwise valid
                         // chunks. Fill the exact hole (including this chunk) from
                         // the log, whose offset is the transport's sequence number.
-                        let path = log_file.clone();
-                        let end = chunk.end_offset;
-                        match tokio::task::spawn_blocking(move || read_log_range(&path, offset, Some(end))).await {
-                            Ok(Ok((size, buf))) => {
+                        match reader.read_blocking(offset, Some(chunk.end_offset)).await {
+                            Ok((size, buf)) => {
                                 offset = size;
                                 buf
                             }
@@ -1037,14 +1241,15 @@ fn spawn_tail(pid: u32, log_file: String, raw: bool) -> mpsc::Receiver<Vec<u8>> 
                     } else {
                         chunk.data
                     };
-                    offset = chunk.end_offset.max(offset);
+                    // A ring is only a hint: trust what the log read returned.
+                    if !is_ring { offset = chunk.end_offset.max(offset); }
                     let text = decode_log(&data, raw);
                     let skip = !raw && text.trim().is_empty();
                     if !skip && tx.send(sse_frame(&json!(text))).await.is_err() {
                         return;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(SSE_PING_MS)) => {
+                _ = pings.tick() => {
                     if tx.send(b": ping\n\n".to_vec()).await.is_err() { return; }
                 }
                 _ = durable_tick.tick() => {
@@ -1053,14 +1258,11 @@ fn spawn_tail(pid: u32, log_file: String, raw: bool) -> mpsc::Receiver<Vec<u8>> 
                     // never wakes `live.recv()`. Periodically catch up from that
                     // log. `offset` is also the datagram sequence number, so a
                     // later queued datagram is de-duplicated by the normal branch.
-                    let path = log_file.clone();
-                    let read = tokio::task::spawn_blocking(move || {
-                        read_log_range(&path, offset, None)
-                    })
-                    .await;
-                    if let Ok(Ok((size, buf))) = read {
+                    if let Ok((size, buf)) = reader.read_blocking(offset, None).await {
                         offset = size;
-                        if !buf.is_empty() {
+                        if buf.is_empty() {
+                            reader.release_if_old();
+                        } else {
                             let text = decode_log(&buf, raw);
                             let skip = !raw && text.trim().is_empty();
                             if !skip && tx.send(sse_frame(&json!(text))).await.is_err() {
@@ -1070,70 +1272,84 @@ fn spawn_tail(pid: u32, log_file: String, raw: bool) -> mpsc::Receiver<Vec<u8>> 
                     }
                 }
             }
-            #[cfg(not(unix))]
-            {
-                // Non-Unix platforms retain the durable-log fallback until they
-                // gain an equivalent local datagram transport.
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let read = tokio::task::spawn_blocking({
-                    let log_file = log_file.clone();
-                    move || -> std::io::Result<(u64, Vec<u8>)> {
-                        let mut f = std::fs::File::open(&log_file)?;
-                        let size = f.metadata()?.len();
-                        if size <= offset {
-                            return Ok((size, Vec::new()));
-                        }
-                        f.seek(SeekFrom::Start(offset))?;
-                        let mut buf = Vec::new();
-                        f.read_to_end(&mut buf)?;
-                        Ok((size, buf))
-                    }
-                })
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-                if let Ok((size, buf)) = read {
-                    offset = size;
-                    if !buf.is_empty() {
-                        let text = decode_log(&buf, raw);
-                        let skip = !raw && text.trim().is_empty();
-                        if !skip && tx.send(sse_frame(&json!(text))).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                if last_ping.elapsed() >= Duration::from_millis(SSE_PING_MS) {
-                    last_ping = std::time::Instant::now();
-                    if tx.send(b": ping\n\n".to_vec()).await.is_err() {
-                        return;
-                    }
-                }
-            }
         }
     });
     rx
 }
 
-/// Read bytes after `offset`, optionally stopping at `through`. A file smaller
-/// than the remembered offset was compacted; reset to its new EOF without
-/// replaying tens of megabytes of retained history.
-fn read_log_range(
-    path: &str,
-    offset: u64,
-    through: Option<u64>,
-) -> std::io::Result<(u64, Vec<u8>)> {
-    let mut f = std::fs::File::open(path)?;
-    let size = f.metadata()?.len();
-    if size < offset {
-        return Ok((size, Vec::new()));
+/// One viewer's view of a log, which keeps the file open between reads.
+///
+/// Opening is the slow part on Windows: antivirus can hold up each open by an
+/// unsigned program for several milliseconds (6 measured, against 0.02 for the
+/// read), and a viewer needs a read for every keystroke echoed.
+struct LogReader {
+    path: String,
+    open: Option<(std::fs::File, std::time::Instant)>,
+}
+
+impl LogReader {
+    /// How long an idle viewer trusts its open file. Compaction shortens the
+    /// log in place, but a log that is replaced is only seen by opening again.
+    const MAX_AGE: Duration = Duration::from_secs(5);
+
+    fn new(path: String) -> Self {
+        Self { path, open: None }
     }
-    let end = through.unwrap_or(size).min(size);
-    if end <= offset {
-        return Ok((end, Vec::new()));
+
+    /// Read bytes after `offset`, optionally stopping at `through`. A file
+    /// smaller than the remembered offset was compacted; reset to its new EOF
+    /// without replaying tens of megabytes of retained history.
+    fn read(&mut self, offset: u64, through: Option<u64>) -> std::io::Result<(u64, Vec<u8>)> {
+        let (f, _) = match &mut self.open {
+            Some(open) => open,
+            none => none.insert((std::fs::File::open(&self.path)?, std::time::Instant::now())),
+        };
+        let size = f.metadata()?.len();
+        if size < offset {
+            return Ok((size, Vec::new()));
+        }
+        let end = through.unwrap_or(size).min(size);
+        if end <= offset {
+            return Ok((end, Vec::new()));
+        }
+        f.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0; (end - offset) as usize];
+        f.read_exact(&mut buf)?;
+        Ok((end, buf))
     }
-    f.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0; (end - offset) as usize];
-    f.read_exact(&mut buf)?;
-    Ok((end, buf))
+
+    /// `read` on the blocking pool. Any failure drops the file, so the next
+    /// read opens it again.
+    async fn read_blocking(
+        &mut self,
+        offset: u64,
+        through: Option<u64>,
+    ) -> std::io::Result<(u64, Vec<u8>)> {
+        let mut reader = Self {
+            path: self.path.clone(),
+            open: self.open.take(),
+        };
+        let (open, result) = tokio::task::spawn_blocking(move || {
+            let result = reader.read(offset, through);
+            (reader.open, result)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        self.open = open.filter(|_| result.is_ok());
+        result
+    }
+
+    /// Call when there is nothing new, so that keystrokes rarely wait for the
+    /// next open.
+    fn release_if_old(&mut self) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= Self::MAX_AGE)
+        {
+            self.open = None;
+        }
+    }
 }
 
 fn decode_log(buf: &[u8], raw: bool) -> String {
@@ -1164,6 +1380,133 @@ fn control_code(name: &str) -> &'static str {
     }
 }
 
+/// Is `s` PURELY terminal auto-reply chatter — one or more Cursor Position
+/// Reports (`ESC[r;cR`, incl. the `?`-prefixed DECXCPR form), Device
+/// Attributes (`ESC[?..c` / `ESC[>..c`) or Device Status Reports (`ESC[<n>n`)?
+/// Mirrors `isTerminalReply` in `ts/terminalReply.ts`: such writes are protocol
+/// noise, not input, so they must not advance the input activity marker.
+pub fn is_terminal_reply(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        // OSC colour / palette replies (`ESC]10|11|12;rgb:..` / `ESC]4;N;rgb:..`),
+        // ended by BEL or ST: mirrors `isUnpromptedTerminalReply` in ts/terminalReply.ts.
+        if b[i] == 0x1b && b.get(i + 1) == Some(&b']') {
+            match osc_color_reply_len(&b[i..]) {
+                Some(n) => {
+                    i += n;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if !(b[i] == 0x1b && b.get(i + 1) == Some(&b'[')) {
+            return false;
+        }
+        i += 2;
+        let start = i;
+        match b.get(i) {
+            Some(b'?') => {
+                // `?<digits;...>R` (DECXCPR) or `?<digits;...>c` (DA)
+                i += 1;
+                let s0 = i;
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b';') {
+                    i += 1;
+                }
+                match b.get(i) {
+                    Some(b'c') => {}
+                    Some(b'R') if i > s0 && b[s0].is_ascii_digit() => {}
+                    _ => return false,
+                }
+            }
+            Some(b'>') => {
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b';') {
+                    i += 1;
+                }
+                if b.get(i) != Some(&b'c') {
+                    return false;
+                }
+            }
+            _ => {
+                // `<digits;...>R` (CPR) or `<digits?>n` (DSR)
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b';') {
+                    i += 1;
+                }
+                let params = &b[start..i];
+                match b.get(i) {
+                    Some(b'n') if params.iter().all(|c| c.is_ascii_digit()) => {}
+                    Some(b'R')
+                        if !params.is_empty()
+                            && params[0].is_ascii_digit()
+                            && !params.ends_with(b";") =>
+                    {
+                        if params.contains(&b';')
+                            && params.split(|c| *c == b';').any(|p| p.is_empty())
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Length of a leading `ESC ] (10|11|12 | 4;<n>) ; rgb:<h>[/<h>..] (BEL | ESC \\)` reply.
+fn osc_color_reply_len(b: &[u8]) -> Option<usize> {
+    let mut i = 2; // past ESC ]
+    let digits = |i: &mut usize| {
+        let s = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        &b[s..*i]
+    };
+    match digits(&mut i) {
+        b"10" | b"11" | b"12" => {}
+        b"4" => {
+            if b.get(i) != Some(&b';') {
+                return None;
+            }
+            i += 1;
+            if digits(&mut i).is_empty() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    if !b[i..].starts_with(b";rgb:") {
+        return None;
+    }
+    i += 5;
+    loop {
+        let s = i;
+        while i < b.len() && b[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+        if !(1..=4).contains(&(i - s)) {
+            return None;
+        }
+        if b.get(i) == Some(&b'/') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    match b.get(i) {
+        Some(0x07) => Some(i + 1),
+        Some(0x1b) if b.get(i + 1) == Some(&b'\\') => Some(i + 2),
+        _ => None,
+    }
+}
+
 fn write_fifo(path: &str, data: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -1183,6 +1526,130 @@ fn write_fifo(path: &str, data: &[u8]) -> std::io::Result<()> {
     }
 }
 
+fn send_target_mismatch(rec: &PidRecord, req: &Value) -> Option<String> {
+    if let Some(v) = req.get("expectedPid").filter(|v| !v.is_null()) {
+        let Some(expected_pid) = v.as_u64().filter(|p| *p > 0) else {
+            return Some(format!(
+                "target changed: expected pid {v}, resolved pid {}",
+                rec.pid
+            ));
+        };
+        if u64::from(rec.pid) != expected_pid {
+            return Some(format!(
+                "target changed: expected pid {expected_pid}, resolved pid {}",
+                rec.pid
+            ));
+        }
+    }
+    if let Some(v) = req.get("expectedCli").filter(|v| !v.is_null()) {
+        let expected_cli = v.as_str().map(str::trim).unwrap_or("");
+        let actual_cli = rec.cli.trim();
+        if expected_cli.is_empty() || !actual_cli.eq_ignore_ascii_case(expected_cli) {
+            return Some(format!(
+                "target changed: expected cli {}, resolved cli {}",
+                if expected_cli.is_empty() {
+                    v.to_string()
+                } else {
+                    expected_cli.to_string()
+                },
+                if actual_cli.is_empty() {
+                    "unknown"
+                } else {
+                    actual_cli
+                }
+            ));
+        }
+    }
+    if let Some(v) = req.get("expectedAgentId").filter(|v| !v.is_null()) {
+        let expected_id = v.as_str().map(str::trim).unwrap_or("");
+        let actual_id = rec.agent_id.as_deref().map(str::trim).unwrap_or("");
+        if expected_id.is_empty()
+            || actual_id.is_empty()
+            || !actual_id.eq_ignore_ascii_case(expected_id)
+        {
+            return Some(format!(
+                "target changed: expected agent_id {}, resolved agent_id {}",
+                if expected_id.is_empty() {
+                    v.to_string()
+                } else {
+                    expected_id.to_string()
+                },
+                if actual_id.is_empty() {
+                    "none"
+                } else {
+                    actual_id
+                }
+            ));
+        }
+    }
+    if let Some(v) = req.get("expectedStartedAt").filter(|v| !v.is_null()) {
+        let Some(expected_started_at) = v.as_i64().filter(|ts| *ts > 0) else {
+            return Some(format!(
+                "target changed: expected started_at {v}, resolved started_at {}",
+                rec.started_at
+            ));
+        };
+        if rec.started_at <= 0 || rec.started_at != expected_started_at {
+            return Some(format!(
+                "target changed: expected started_at {expected_started_at}, resolved started_at {}",
+                if rec.started_at > 0 {
+                    rec.started_at.to_string()
+                } else {
+                    "none".to_string()
+                }
+            ));
+        }
+    }
+    None
+}
+
+/// Is any `expected*` identity-guard field set on this send request?
+fn is_guarded_send(req: &Value) -> bool {
+    [
+        "expectedPid",
+        "expectedCli",
+        "expectedAgentId",
+        "expectedStartedAt",
+    ]
+    .iter()
+    .any(|k| req.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// Guarded delivery (any `expected*` field set) must not type into a record that
+/// has exited or whose process is gone: `resolve_one` falls back to a dead record
+/// when nothing live matches, and the identity guard alone would still pass it.
+fn send_target_gone(rec: &PidRecord, req: &Value) -> Option<String> {
+    let guarded = is_guarded_send(req);
+    if guarded && (rec.status == "exited" || !is_process_alive(rec.pid)) {
+        return Some(format!("pid {}: target agent has exited", rec.pid));
+    }
+    None
+}
+
+/// Re-validate a guarded send target right before the delayed trailing write
+/// (the paste-settle gap is long enough for the agent to exit or be replaced).
+/// `fresh` is the re-resolved record; returns a 409 reason, or None to proceed.
+fn recheck_guarded_target(
+    rec: &PidRecord,
+    req: &Value,
+    fresh: Result<PidRecord, String>,
+) -> Option<String> {
+    let guarded = is_guarded_send(req);
+    if !guarded {
+        return None;
+    }
+    let Ok(fresh) = fresh else {
+        return Some(format!("pid {}: target agent is no longer live", rec.pid));
+    };
+    if fresh.pid != rec.pid {
+        return Some(format!(
+            "target changed: resolved pid {}, now resolves to pid {}",
+            rec.pid, fresh.pid
+        ));
+    }
+    send_target_gone(&fresh, req).or_else(|| send_target_mismatch(&fresh, req))
+}
+
 async fn handle_send(body: &str) -> ApiResponse {
     let Ok(req) = serde_json::from_str::<Value>(body) else {
         return text(400, "invalid JSON body");
@@ -1198,7 +1665,11 @@ async fn handle_send(body: &str) -> ApiResponse {
         .to_string();
     // A message from a shared room names the room, not our alias for it, in
     // its reply hint; fill ours in (serve/reply_alias.rs).
-    if msg.starts_with("<ay-msg ") && msg.contains("<alias-for-room-") {
+    if regex::Regex::new(r"^<ay-(?:remote-)?msg(?:-[0-9a-f]{8})? ")
+        .unwrap()
+        .is_match(&msg)
+        && (msg.contains("<alias-for-room-") || msg.contains("&lt;alias-for-room-"))
+    {
         let aliases = super::reply_alias::room_aliases();
         msg = super::reply_alias::fill_room_alias(&msg, |room| aliases.get(room).cloned());
     }
@@ -1211,9 +1682,70 @@ async fn handle_send(body: &str) -> ApiResponse {
         Ok(r) => r,
         Err(e) => return text(404, e),
     };
+    if let Some(reason) = send_target_mismatch(&rec, &req) {
+        return text(409, reason);
+    }
+    if let Some(reason) = send_target_gone(&rec, &req) {
+        return text(409, reason);
+    }
     let Some(fifo) = rec.fifo_file.clone() else {
         return text(409, format!("pid {}: no fifo_file", rec.pid));
     };
+
+    // Stream-mode agents expect structured NDJSON envelopes on their FIFO
+    // (messages, interrupts, and permission/question answers) rather than raw
+    // terminal keystrokes.
+    if crate::stream::state::is_stream_record(&rec) {
+        let interrupt = req
+            .get("interrupt")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || matches!(code.as_str(), "ctrl-c" | "ctrl+c" | "esc" | "escape");
+        let answer = req.get("answer").and_then(|a| {
+            let req_id = a
+                .get("reqId")
+                .or_else(|| a.get("req_id"))
+                .and_then(|v| v.as_str())?
+                .to_string();
+            let choice = a.get("choice").and_then(|v| v.as_str())?.to_string();
+            Some((req_id, choice))
+        });
+        let text_opt = if msg.is_empty() { None } else { Some(msg) };
+        let stream_req = crate::stream::send::StreamSendRequest {
+            text: text_opt,
+            interrupt,
+            answer,
+            timeout_ms: 30_000,
+            wait_receipt: false,
+        };
+        let (receipt_id, payload) = match crate::stream::send::build_fifo_payload(&rec, &stream_req)
+        {
+            Ok(p) => p,
+            Err(e) => return text(400, e),
+        };
+        return match write_fifo(&fifo, payload.as_bytes()) {
+            Ok(()) => {
+                crate::fifo::touch_input_activity(rec.pid);
+                json_res(
+                    200,
+                    &json!({
+                        "ok": true,
+                        "pid": rec.pid,
+                        "cli": rec.cli,
+                        "cwd": rec.cwd,
+                        "agentId": rec.agent_id,
+                        "mode": "stream",
+                        "receiptId": receipt_id,
+                    }),
+                )
+            }
+            Err(e) => text(
+                409,
+                format!("pid {}: stream fifo write failed: {e}", rec.pid),
+            ),
+        };
+    }
+
     let trailing = control_code(&code);
     // The FIFO is opened O_NONBLOCK and a keystroke is only a few bytes. Moving
     // every write through Tokio's blocking pool added scheduler jitter larger
@@ -1226,6 +1758,11 @@ async fn handle_send(body: &str) -> ApiResponse {
         match write(msg.as_bytes()) {
             Ok(()) => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                if is_guarded_send(&req) {
+                    if let Some(reason) = recheck_guarded_target(&rec, &req, resolve_one(kw)) {
+                        return text(409, reason);
+                    }
+                }
                 write(trailing.as_bytes())
             }
             Err(e) => Err(e),
@@ -1235,7 +1772,11 @@ async fn handle_send(body: &str) -> ApiResponse {
     };
     match result {
         Ok(()) => {
-            crate::fifo::touch_stdin_activity(rec.pid);
+            // Terminal auto-replies forwarded by a viewer are protocol noise, not
+            // input: only meaningful writes advance the idle clock's marker.
+            if !is_terminal_reply(&msg) {
+                crate::fifo::touch_input_activity(rec.pid);
+            }
             json_res(
                 200,
                 &json!({
@@ -1256,19 +1797,13 @@ async fn handle_send(body: &str) -> ApiResponse {
 fn hostname() -> String {
     #[cfg(unix)]
     {
-        let mut buf = [0u8; 256];
-        unsafe {
-            if libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) == 0 {
-                if let Some(end) = buf.iter().position(|&b| b == 0) {
-                    if let Ok(s) = std::str::from_utf8(&buf[..end]) {
-                        // Keep the FULL hostname (e.g. "tak.local") — the TS
-                        // daemon reports os.hostname() verbatim, and the console
-                        // dedupes agents by host label; a stripped domain would
-                        // make the same machine look like two hosts.
-                        return s.to_string();
-                    }
-                }
-            }
+        // Keep the FULL hostname (e.g. "tak.local") — the TS daemon reports
+        // os.hostname() verbatim, and the console dedupes agents by host
+        // label; a stripped domain would make the same machine look like two
+        // hosts.
+        let name = crate::identity::raw_hostname();
+        if !name.is_empty() {
+            return name;
         }
     }
     std::env::var("COMPUTERNAME")
@@ -1302,6 +1837,7 @@ fn host_info() -> Value {
     // Only getloadavg (unix) writes into it; stays all-zero elsewhere.
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut loadavg = [0f64; 3];
+    // SAFETY: getloadavg writes at most 3 doubles, the array's length.
     #[cfg(unix)]
     unsafe {
         libc::getloadavg(loadavg.as_mut_ptr(), 3);
@@ -1315,15 +1851,7 @@ fn host_info() -> Value {
     // Managed vs unattributed resource split, from the background sampler, for
     // the room header line ("2.3G/9.6G of 36G"). Degrades to zeros before the
     // sampler's first pass.
-    let snap = crate::serve::sampler::res_snapshot();
-    let mut managed_rss: u64 = 0;
-    let mut managed_procs: usize = 0;
-    for (_pid, series) in &snap.agents {
-        if let Some((_, last)) = series.last() {
-            managed_rss = managed_rss.saturating_add(last.rss);
-            managed_procs = managed_procs.saturating_add(last.procs);
-        }
-    }
+    let (bucket_secs, managed, unattributed) = crate::serve::sampler::res_totals();
     json!({
         "host": hostname(),
         "platform": std::env::consts::OS,
@@ -1333,11 +1861,11 @@ fn host_info() -> Value {
         "mem": { "total": mem.total, "free": mem.free, "available": mem.available },
         "uptime": host_stats::uptime_secs(),
         "resources": {
-            "bucket_secs": snap.bucket_secs,
-            "managed_rss": managed_rss,
-            "managed_procs": managed_procs,
-            "unattributed_rss": snap.unattributed.rss,
-            "unattributed_procs": snap.unattributed.procs,
+            "bucket_secs": bucket_secs,
+            "managed_rss": managed.rss,
+            "managed_procs": managed.procs,
+            "unattributed_rss": unattributed.rss,
+            "unattributed_procs": unattributed.procs,
         },
         "caps": { "send": true, "kill": false, "spawn": false, "spawnHook": false, "provision": false },
     })
@@ -1346,10 +1874,8 @@ fn host_info() -> Value {
 /// The per-agent resource window for the console heatmap, keyed by wrapper pid.
 /// Null when the sampler has not yet recorded this agent.
 fn res_field(pid: u32) -> Value {
-    let snap = crate::serve::sampler::res_snapshot();
-    let bucket_secs = snap.bucket_secs;
-    match snap.agents.get(&pid) {
-        Some(series) => {
+    match crate::serve::sampler::res_series(pid) {
+        Some((bucket_secs, series)) => {
             let t: Vec<i64> = series.iter().map(|(t, _)| *t).collect();
             let cpu: Vec<f64> = series.iter().map(|(_, b)| b.cpu_seconds).collect();
             let rss: Vec<u64> = series.iter().map(|(_, b)| b.rss).collect();
@@ -1369,13 +1895,13 @@ fn res_field(pid: u32) -> Value {
 // ---- router -------------------------------------------------------------------
 
 fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
-    query
-        .split('&')
-        .filter_map(|kv| {
-            let mut it = kv.splitn(2, '=');
-            Some((it.next()?.to_string(), it.next().unwrap_or("").to_string()))
-        })
-        .collect()
+    let mut values = std::collections::HashMap::new();
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        values
+            .entry(key.into_owned())
+            .or_insert_with(|| value.into_owned());
+    }
+    values
 }
 
 pub(crate) fn url_decode(s: &str) -> String {
@@ -1484,8 +2010,32 @@ pub async fn handle(method: &str, path_with_query: &str, body: &str) -> ApiRespo
             &json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "features": ["rtc-stdin-v1"],
+                "sendTargetGuard": true,
             }),
         ),
+        ("GET", "/api/schedule-summary") => {
+            // The JS CLI owns both local schedule sources. Its JSON mode only
+            // exports timetable fields and works without an account or network.
+            let launcher = std::env::var_os("AGENT_YES_JS_CLI").unwrap_or_else(|| "ay".into());
+            let mut cmd = tokio::process::Command::new(launcher);
+            if let Some(env) = super::shell_env::login_shell_env() {
+                cmd.envs(env);
+            }
+            cmd.args(["schedule", "list", "--json"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            if let Ok(Ok(output)) =
+                tokio::time::timeout(std::time::Duration::from_secs(6), cmd.output()).await
+            {
+                if output.status.success() {
+                    if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&output.stdout) {
+                        return json_res(200, &Value::Array(rows));
+                    }
+                }
+            }
+            text(503, "Schedule unavailable")
+        }
         ("GET", "/api/host") => json_res(200, &host_info()),
         ("GET", p) if p.starts_with("/api/size/") => {
             let kw = url_decode(&p["/api/size/".len()..]);
@@ -1525,6 +2075,54 @@ pub async fn handle(method: &str, path_with_query: &str, body: &str) -> ApiRespo
                     Ok(res) => json_res(200, &res),
                     Err((status, msg)) => text(status, msg),
                 },
+                Err(e) => text(404, e),
+            }
+        }
+        // `ay status <remote>:<kw>` / `ay read <remote>:<kw>` — the TS daemon
+        // served these but this one 404'd them, so every remote status/read
+        // against a Rust `ay serve` failed with "not found".
+        ("GET", p) if p.starts_with("/api/status/") => {
+            let kw = url_decode(&p["/api/status/".len()..]);
+            match tokio::task::spawn_blocking(move || resolve_one(&kw).map(|r| status_json(&r)))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            {
+                Ok(v) => json_res(200, &v),
+                Err(e) => text(404, e),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/read/") => {
+            let kw = url_decode(&p["/api/read/".len()..]);
+            let mode = q.get("mode").cloned().unwrap_or_else(|| "tail".into());
+            let n = q
+                .get("n")
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(96);
+            match tokio::task::spawn_blocking(move || read_text(&kw, &mode, n))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            {
+                Ok(body) => ApiResponse {
+                    status: 200,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: Body::Full(body.into_bytes()),
+                },
+                Err(e) => text(404, e),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/events/") => {
+            let kw = url_decode(&p["/api/events/".len()..]);
+            match resolve_one(&kw) {
+                Ok(r) => {
+                    let path =
+                        crate::stream::state::event_file_for(r.log_file.as_deref(), &r.cwd, r.pid);
+                    ApiResponse {
+                        status: 200,
+                        content_type: "text/event-stream".into(),
+                        body: Body::Stream(spawn_events(path)),
+                    }
+                }
                 Err(e) => text(404, e),
             }
         }
@@ -1757,6 +2355,116 @@ pub async fn handle(method: &str, path_with_query: &str, body: &str) -> ApiRespo
 mod tests {
     use super::*;
 
+    /// A synthetic agent log: transcript lines that scroll off, a todo block
+    /// that later output pushes far up, a spinner block redrawn in place, and
+    /// optionally a numbered menu or a switch to the alternate screen.
+    fn synthetic_log(frames: usize, menu: bool, alt: bool) -> Vec<u8> {
+        let mut out = String::new();
+        out.push_str("\x1b]0;synthetic task\x07");
+        out.push_str(
+            "  ⎿  ☒ parse the config\r\n     ◼ render the list\r\n     ☐ write the tests\r\n",
+        );
+        for i in 0..frames {
+            if i > 0 {
+                out.push_str("\x1b[3A\r");
+            }
+            if i % 2 == 0 {
+                out.push_str(&format!(
+                    "\x1b[2K\x1b[36m●\x1b[0m step {i}: index the alpha module\r\n"
+                ));
+            }
+            out.push_str(&format!(
+                "\x1b[2K✻ Compiling… ({i}s · esc to interrupt)\r\n"
+            ));
+            out.push_str("\x1b[2K  ? for shortcuts · 2 shells · 1 monitor\r\n\x1b[2K> \r\n");
+        }
+        if menu {
+            // The spinner block gives way to the menu.
+            out.push_str("\x1b[3A\r\x1b[JDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n");
+        }
+        if alt {
+            out.push_str("\x1b[?1049h\x1b[2J");
+            for i in 0..50 {
+                out.push_str(&format!(
+                    "\x1b[{};1H\x1b[2Kalt row {i}\x1b[45;1H✢ Drawing ({i}s)",
+                    i % 40 + 1
+                ));
+            }
+        }
+        out.into_bytes()
+    }
+
+    #[test]
+    fn screen_fields_render_like_the_cell_replay() {
+        // Every field the list derives from the rendered log must come out the
+        // same as from the replay that kept its whole history as cells.
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("short", synthetic_log(20, false, false)),
+            ("scrolled", synthetic_log(3_000, false, false)),
+            ("menu", synthetic_log(1_500, true, false)),
+            ("alt", synthetic_log(1_000, false, true)),
+        ];
+        let pats = cli_patterns("claude");
+        for (name, data) in cases {
+            let path = dir.path().join(format!("{name}.raw.log"));
+            std::fs::write(&path, &data).unwrap();
+            let log = path.to_str().unwrap();
+            let legacy = |window: usize, rows: usize| {
+                let buf = &data[data.len().saturating_sub(window)..];
+                let lines = crate::vterm::render_text_with_cells(buf, 50, 200);
+                let skip = if rows > 0 {
+                    lines.len().saturating_sub(rows)
+                } else {
+                    0
+                };
+                lines[skip..].to_vec()
+            };
+            let screen = legacy(32_768, 40);
+            assert_eq!(
+                log_status_text(Some(log)),
+                parse_status_text(&screen),
+                "{name}"
+            );
+            assert_eq!(
+                log_badges(Some(log)),
+                crate::serve::meta::match_badges(&screen),
+                "{name}"
+            );
+            assert_eq!(
+                log_needs_input(Some(log), "claude"),
+                crate::serve::meta::classify_needs_input(&screen, &pats.0, &pats.1)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+                "{name}"
+            );
+            assert_eq!(
+                log_tasks(Some(log)),
+                crate::serve::meta::parse_task_counts(&legacy(256 * 1024, 0))
+                    .map(|t| json!({ "done": t.done, "total": t.total }))
+                    .unwrap_or(Value::Null),
+                "{name}"
+            );
+            assert_eq!(
+                render_tail_lines(log, 4 * 1024 * 1024, 0).unwrap().2,
+                legacy(4 * 1024 * 1024, 0),
+                "{name}"
+            );
+        }
+        // The fixtures do exercise what they are meant to.
+        let log = dir.path().join("menu.raw.log");
+        assert!(log_needs_input(log.to_str(), "claude").is_string());
+        let log = dir.path().join("scrolled.raw.log");
+        assert_eq!(
+            log_status_text(log.to_str()).as_deref(),
+            Some("✻ Compiling… (2999s · esc to interrupt)")
+        );
+        assert_eq!(
+            log_badges(log.to_str()),
+            vec!["shells:2 shells", "monitors:1 monitor"]
+        );
+    }
+
     #[test]
     fn parse_status_text_spinner_and_hints() {
         let lines = vec![
@@ -1847,23 +2555,300 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("tail.raw.log");
         std::fs::write(&p, b"abcdefghij").unwrap();
+        let mut log = LogReader::new(p.to_string_lossy().into_owned());
 
         // A missing datagram between offsets 3 and 10 is recovered exactly.
-        let (end, bytes) = read_log_range(p.to_str().unwrap(), 3, Some(10)).unwrap();
+        let (end, bytes) = log.read(3, Some(10)).unwrap();
         assert_eq!(end, 10);
         assert_eq!(bytes, b"defghij");
 
         // Snapshot de-duplication asks for an empty [EOF, EOF] range.
-        let (end, bytes) = read_log_range(p.to_str().unwrap(), 10, Some(10)).unwrap();
+        let (end, bytes) = log.read(10, Some(10)).unwrap();
         assert_eq!(end, 10);
         assert!(bytes.is_empty());
 
         // Compaction makes the remembered offset invalid: reset, don't replay
         // retained history as if it were new output.
         std::fs::write(&p, b"new").unwrap();
-        let (end, bytes) = read_log_range(p.to_str().unwrap(), 10, None).unwrap();
+        let (end, bytes) = log.read(10, None).unwrap();
         assert_eq!(end, 3);
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn log_reader_keeps_the_file_open_but_notices_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("kept.raw.log");
+        std::fs::write(&p, b"old").unwrap();
+        let mut log = LogReader::new(p.to_string_lossy().into_owned());
+        assert_eq!(log.read(0, None).unwrap().1, b"old");
+
+        // An open viewer must not stop the agent from replacing its log.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(&p, b"brand new").unwrap();
+        log.release_if_old();
+        assert!(log.open.is_some(), "a fresh handle is kept");
+        assert_eq!(log.read(3, None).unwrap(), (3, Vec::new()));
+
+        let (_, opened) = log.open.as_mut().unwrap();
+        *opened = opened.checked_sub(LogReader::MAX_AGE).unwrap();
+        log.release_if_old();
+        assert_eq!(log.read(0, None).unwrap().1, b"brand new");
+    }
+
+    #[test]
+    fn read_slices_rendered_lines_like_the_ts_daemon() {
+        let screen: Vec<&str> = "one\ntwo  \nthree\nfour\n\n\n".lines().collect();
+        let screen = &screen[..];
+        assert_eq!(slice_lines(screen, "tail", 2), "three\nfour");
+        assert_eq!(slice_lines(screen, "head", 2), "one\ntwo");
+        assert_eq!(slice_lines(screen, "cat", 1), "one\ntwo\nthree\nfour");
+        // n past either end clamps instead of panicking
+        assert_eq!(slice_lines(screen, "tail", 99), "one\ntwo\nthree\nfour");
+        assert_eq!(slice_lines(screen, "head", 99), "one\ntwo\nthree\nfour");
+        assert_eq!(slice_lines::<&str>(&[], "tail", 5), "");
+    }
+
+    #[test]
+    fn status_snapshot_matches_the_ts_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("1111.raw.log");
+        std::fs::write(&log, "hello\r\n").unwrap();
+        let rec: PidRecord = serde_json::from_value(json!({
+            "pid": 4_000_000_002u32, "cli": "claude", "cwd": "/repo/alpha",
+            "prompt": null, "log_file": log.to_str().unwrap(), "status": "exited",
+            "exit_code": 0, "exit_reason": "done", "started_at": 1_000,
+            "agent_id": "abcdef123456",
+        }))
+        .unwrap();
+        let v = status_json(&rec);
+        assert_eq!(v["agent_id"], "abcdef123456");
+        // exited maps to the local `ay status` vocabulary
+        assert_eq!(v["state"], "stopped");
+        assert_eq!(v["cwd"], "/repo/alpha");
+        assert_eq!(v["exit_reason"], "done");
+        assert!(v["log_mtime_ms"].is_null());
+        for k in [
+            "pid",
+            "agent_id",
+            "cli",
+            "workdir",
+            "workdir_source",
+            "activity",
+            "question",
+            "note",
+            "started_at",
+            "age_ms",
+            "exit_code",
+            "log_file",
+        ] {
+            assert!(v.get(k).is_some(), "missing {k}");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_and_read_routes_exist() {
+        // Regression: the Rust daemon had no /api/status/ or /api/read/, so a
+        // remote `ay status|read|tail <host>:<kw>` got the router's bare
+        // "not found" even for a live agent. An unknown keyword must now reach
+        // the resolver and say so.
+        for path in [
+            "/api/status/zz-no-such-agent-zz",
+            "/api/read/zz-no-such-agent-zz?mode=tail&n=5",
+        ] {
+            let res = handle("GET", path, "").await;
+            assert_eq!(res.status, 404, "{path}");
+            let Body::Full(b) = res.body else {
+                panic!("{path}: streamed body")
+            };
+            let body = String::from_utf8_lossy(&b);
+            assert!(body.contains("no agent matches"), "{path}: {body}");
+        }
+    }
+
+    #[test]
+    fn query_parameters_follow_form_encoding() {
+        let q = parse_query("%71=a+b%2B%26%3D%2F%C3%A9&q=ignored&empty&encoded=%252F");
+        assert_eq!(q["q"], "a b+&=/é");
+        assert_eq!(q["empty"], "");
+        assert_eq!(q["encoded"], "%2F");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn quiet_tail_sends_a_heartbeat() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut tail = spawn_tail(
+            4_000_000_002,
+            file.path().to_string_lossy().into_owned(),
+            true,
+        );
+        tail.recv().await.unwrap();
+        let ping = tokio::time::timeout(Duration::from_millis(SSE_PING_MS + 500), tail.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ping, b": ping\n\n");
+    }
+
+    fn synth_rec(pid: u32, agent_id: &str, started_at: i64) -> PidRecord {
+        serde_json::from_value(json!({
+            "pid": pid,
+            "cli": "bash",
+            "cwd": "/repo/alpha",
+            "started_at": started_at,
+            "status": "active",
+            "agent_id": agent_id,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn pick_one_prefers_exact_agent_id_over_newer_prefix_match() {
+        let recs = vec![
+            synth_rec(0, "abcdef123456", 1_000),
+            synth_rec(0, "abcdef1234567890", 2_000),
+        ];
+        let got = pick_one(recs, "abcdef123456").unwrap();
+        assert_eq!(got.agent_id.as_deref(), Some("abcdef123456"));
+    }
+
+    #[test]
+    fn recheck_guarded_target_catches_exit_or_swap_after_paste_settle() {
+        let me = std::process::id();
+        let rec = synth_rec(me, "a1b2c3d4e5f6", 1_700_000_000_000);
+        let guard = json!({"expectedPid": me});
+        // Unguarded sends are never rechecked.
+        assert_eq!(
+            recheck_guarded_target(&rec, &json!({}), Err("x".into())),
+            None
+        );
+        // Still the same live record.
+        assert_eq!(recheck_guarded_target(&rec, &guard, Ok(rec.clone())), None);
+        // Vanished from the registry.
+        assert!(recheck_guarded_target(&rec, &guard, Err("gone".into()))
+            .unwrap()
+            .contains("no longer live"));
+        // Marked exited meanwhile.
+        let mut exited = rec.clone();
+        exited.status = "exited".into();
+        assert!(recheck_guarded_target(&rec, &guard, Ok(exited))
+            .unwrap()
+            .contains("exited"));
+        // Replaced by another pid.
+        let other = synth_rec(me + 1, "a1b2c3d4e5f6", 1_700_000_000_000);
+        assert!(recheck_guarded_target(&rec, &guard, Ok(other))
+            .unwrap()
+            .contains("now resolves to pid"));
+    }
+
+    #[test]
+    fn unguarded_sends_skip_the_pre_enter_recheck() {
+        assert!(!is_guarded_send(&json!({"keyword": "x", "msg": "hi"})));
+        assert!(!is_guarded_send(&json!({"expectedPid": null})));
+        assert!(is_guarded_send(&json!({"expectedCli": "bash"})));
+        assert!(is_guarded_send(&json!({"expectedStartedAt": 5})));
+    }
+
+    #[test]
+    fn send_target_gone_rejects_exited_or_dead_records_only_when_guarded() {
+        let mut rec: PidRecord = serde_json::from_value(json!({
+            "pid": 2222,
+            "cli": "bash",
+            "cwd": "/repo/alpha",
+            "started_at": 1_700_000_000_000u64,
+            "status": "exited",
+        }))
+        .unwrap();
+        let guard = json!({"expectedPid": 2222});
+        assert!(send_target_gone(&rec, &guard).unwrap().contains("exited"));
+        assert_eq!(send_target_gone(&rec, &json!({})), None);
+        // Status says active but the process is gone (pid 0 is never a live process).
+        rec.status = "active".into();
+        rec.pid = 0;
+        assert!(send_target_gone(&rec, &guard).is_some());
+        assert_eq!(send_target_gone(&rec, &json!({})), None);
+        // A live process with a non-exited status passes.
+        rec.pid = std::process::id();
+        assert_eq!(send_target_gone(&rec, &guard), None);
+    }
+
+    #[test]
+    fn send_target_mismatch_rejects_pid_and_cli_drift() {
+        let rec: PidRecord = serde_json::from_value(json!({
+            "pid": 2222,
+            "cli": "bash",
+            "cwd": "/repo/alpha",
+            "agent_id": "a1b2c3d4e5f6",
+            "started_at": 1_700_000_000_000u64,
+            "status": "active",
+        }))
+        .unwrap();
+        assert_eq!(send_target_mismatch(&rec, &json!({})), None);
+        assert_eq!(
+            send_target_mismatch(
+                &rec,
+                &json!({
+                    "expectedPid": 2222,
+                    "expectedCli": "BASH",
+                    "expectedAgentId": "A1B2C3D4E5F6",
+                    "expectedStartedAt": 1_700_000_000_000u64,
+                })
+            ),
+            None
+        );
+        let pid_err = send_target_mismatch(&rec, &json!({"expectedPid": 1111})).unwrap();
+        assert!(pid_err.contains("expected pid 1111"), "{pid_err}");
+        assert!(pid_err.contains("resolved pid 2222"), "{pid_err}");
+        let cli_err =
+            send_target_mismatch(&rec, &json!({"expectedPid": 2222, "expectedCli": "codex"}))
+                .unwrap();
+        assert!(cli_err.contains("expected cli codex"), "{cli_err}");
+        assert!(cli_err.contains("resolved cli bash"), "{cli_err}");
+        let id_err = send_target_mismatch(
+            &rec,
+            &json!({"expectedPid": 2222, "expectedAgentId": "deadbeef1234"}),
+        )
+        .unwrap();
+        assert!(
+            id_err.contains("expected agent_id deadbeef1234"),
+            "{id_err}"
+        );
+        let ts_err = send_target_mismatch(
+            &rec,
+            &json!({"expectedPid": 2222, "expectedStartedAt": 1_700_000_000_999u64}),
+        )
+        .unwrap();
+        assert!(
+            ts_err.contains("expected started_at 1700000000999"),
+            "{ts_err}"
+        );
+        let missing_id_rec: PidRecord = serde_json::from_value(json!({
+            "pid": 2222,
+            "cli": "bash",
+            "cwd": "/repo/alpha",
+            "started_at": 1_700_000_000_000u64,
+            "status": "active",
+        }))
+        .unwrap();
+        let missing_id_err =
+            send_target_mismatch(&missing_id_rec, &json!({"expectedAgentId": "a1b2c3d4e5f6"}))
+                .unwrap();
+        assert!(
+            missing_id_err.contains("resolved agent_id none"),
+            "{missing_id_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_version_advertises_send_target_guard() {
+        let res = handle("GET", "/api/version", "").await;
+        assert_eq!(res.status, 200);
+        let Body::Full(bytes) = res.body else {
+            panic!("/api/version: streamed body")
+        };
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["sendTargetGuard"], json!(true));
     }
 
     #[tokio::test]
@@ -1887,5 +2872,190 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(String::from_utf8_lossy(&incremental).contains("incremental"));
+    }
+
+    #[tokio::test]
+    async fn live_tail_reads_the_log_on_a_doorbell_ring() {
+        use std::io::Write as _;
+        let pid = 4_000_000_003;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bell.raw.log");
+        std::fs::write(&p, b"snapshot").unwrap();
+        let mut tail = spawn_tail(pid, p.to_string_lossy().into_owned(), true);
+        let next = tokio::time::timeout(Duration::from_secs(1), tail.recv());
+        next.await.unwrap().unwrap();
+
+        // Every byte arrives once and in order, whichever of the ring and the
+        // periodic read gets to it first, and with a ring repeated.
+        // A ring past the end of the log (forged, or from a stale file) must not
+        // move the tail past bytes that are still to come.
+        let ring = |end_offset: u64| {
+            let data = Vec::new();
+            crate::live_output::inject(pid, crate::live_output::LiveChunk { end_offset, data });
+        };
+        let mut log = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        for part in ["one ", "二 ", "three"] {
+            log.write_all(part.as_bytes()).unwrap();
+            let end = log.metadata().unwrap().len();
+            ring(end);
+            ring(end);
+            ring(u64::MAX);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut seen = String::new();
+        while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(300), tail.recv()).await
+        {
+            let f = String::from_utf8(f).unwrap();
+            if let Some(json) = f.strip_prefix("data: ") {
+                seen += &serde_json::from_str::<String>(json.trim()).unwrap();
+            }
+        }
+        assert_eq!(seen, "one 二 three");
+    }
+
+    #[test]
+    fn terminal_auto_replies_are_not_meaningful_input() {
+        for reply in [
+            "\x1b[12;40R",
+            "\x1b[?12;40R",
+            "\x1b[?62;1c",
+            "\x1b[>0;276;0c",
+            "\x1b[0n",
+            "\x1b[12;40R\x1b[?62;1c",
+            "\x1b]11;rgb:ffff/ffff/ffff\x07",
+            "\x1b]10;rgb:0/0/0\x1b\\",
+            "\x1b]12;rgb:ff/00/aa\x07",
+            "\x1b]4;1;rgb:cc00/0000/0000\x07",
+            "\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[12;40R",
+        ] {
+            assert!(is_terminal_reply(reply), "{reply:?} is an auto-reply");
+        }
+        for typed in [
+            "",
+            "hello",
+            "\x1b[A",
+            "ls\r",
+            "\x1b[12;40Rx",
+            "x\x1b[0n",
+            "\x1b[;R",
+            "\x1b]11;rgb:ffff/ffff/ffff",
+            "\x1b]11;?\x07",
+            "\x1b]11;rgb:fffff/0/0\x07",
+            "\x1b]0;title\x07",
+            "\x1b]11;rgb:ffff/ffff/ffff\x07x",
+        ] {
+            assert!(!is_terminal_reply(typed), "{typed:?} is real input");
+        }
+    }
+
+    #[test]
+    fn with_meta_includes_stdin_activity_in_last_active_at() {
+        let _env_guard = crate::log_files::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("AGENT_YES_HOME");
+        std::env::set_var("AGENT_YES_HOME", dir.path());
+
+        let pid = std::process::id();
+        let started_at = 1_700_000_000_000i64;
+        let stdin_at = started_at + 3_600_000;
+        std::fs::create_dir_all(dir.path().join("activity")).unwrap();
+        std::fs::write(
+            dir.path().join("activity").join(format!("{pid}.stdin")),
+            stdin_at.to_string(),
+        )
+        .unwrap();
+
+        let rec = PidRecord {
+            mode: None,
+            pid,
+            cli: "claude".to_string(),
+            prompt: None,
+            cwd: dir.path().to_string_lossy().into_owned(),
+            log_file: None,
+            fifo_file: None,
+            status: "active".to_string(),
+            unresponsive: false,
+            exit_code: None,
+            exit_reason: None,
+            started_at,
+            wrapper_pid: Some(pid),
+            parent_pid: None,
+            agent_id: None,
+            title: None,
+            permissions: None,
+            quota_wait: None,
+        };
+        let meta = with_meta(&rec);
+        assert_eq!(meta["last_stdin_at"], stdin_at);
+        assert_eq!(meta["last_active_at"], stdin_at);
+        // Server clock for skew-safe remote idle math.
+        assert!(meta["observed_at"].as_i64().unwrap_or(0) > 1_700_000_000_000);
+
+        match prev {
+            Some(v) => std::env::set_var("AGENT_YES_HOME", v),
+            None => std::env::remove_var("AGENT_YES_HOME"),
+        }
+    }
+
+    #[test]
+    fn with_meta_last_stdin_at_reflects_automated_input_without_typing() {
+        let _env_guard = crate::log_files::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("AGENT_YES_HOME");
+        std::env::set_var("AGENT_YES_HOME", dir.path());
+
+        let pid = std::process::id();
+        let input_at = now_ms();
+        std::fs::create_dir_all(dir.path().join("activity")).unwrap();
+        std::fs::write(
+            dir.path().join("activity").join(format!("{pid}.input")),
+            input_at.to_string(),
+        )
+        .unwrap();
+
+        let rec = PidRecord {
+            mode: None,
+            pid,
+            cli: "claude".to_string(),
+            prompt: None,
+            cwd: dir.path().to_string_lossy().into_owned(),
+            log_file: None,
+            fifo_file: None,
+            status: "active".to_string(),
+            unresponsive: false,
+            exit_code: None,
+            exit_reason: None,
+            started_at: input_at - 3_600_000,
+            wrapper_pid: Some(pid),
+            parent_pid: None,
+            agent_id: None,
+            title: None,
+            permissions: None,
+            quota_wait: None,
+        };
+        let meta = with_meta(&rec);
+        assert_eq!(meta["last_stdin_at"], input_at);
+        assert_ne!(meta["is_user_typing"], json!(true));
+        assert!(!is_user_typing(pid));
+
+        match prev {
+            Some(v) => std::env::set_var("AGENT_YES_HOME", v),
+            None => std::env::remove_var("AGENT_YES_HOME"),
+        }
+    }
+
+    #[test]
+    fn ls_subscribe_change_key_ignores_observed_at() {
+        let a = json!({"pid": 1, "status": "idle", "observed_at": 1000});
+        let b = json!({"pid": 1, "status": "idle", "observed_at": 2000});
+        assert_eq!(ls_row_change_key(&a), ls_row_change_key(&b));
+        let c = json!({"pid": 1, "status": "active", "observed_at": 2000});
+        assert_ne!(ls_row_change_key(&a), ls_row_change_key(&c));
+        // The row itself is untouched, so the emitted payload still has it.
+        assert_eq!(b["observed_at"], 2000);
     }
 }

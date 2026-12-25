@@ -1,18 +1,32 @@
 import { readFile } from "fs/promises";
+import path from "path";
 import { describe, expect, it } from "bun:test";
 import {
+  cmdServe,
   installerArgv,
+  managerRunStateArgv,
+  MANAGER_TIMED_OUT,
+  runManagerCmd,
   probeDaemon,
   isNoNodeExecError,
   oxmgrVersionHasWindowsFix,
+  parsePm2Daemon,
+  shouldBootstrapOxmgrOverPm2,
   parseGitUrl,
   portlessConsoleUrl,
 } from "./serve.ts";
 
 describe("portlessConsoleUrl", () => {
   it("uses the stable local HTTPS hostname and keeps auth in the fragment", () => {
-    expect(portlessConsoleUrl()).toBe("https://agent-yes.localhost/");
-    expect(portlessConsoleUrl("a b")).toBe("https://agent-yes.localhost/#k=a%20b");
+    const savedPortlessUrl = process.env.PORTLESS_URL;
+    delete process.env.PORTLESS_URL;
+    try {
+      expect(portlessConsoleUrl()).toBe("https://agent-yes.localhost/");
+      expect(portlessConsoleUrl("a b")).toBe("https://agent-yes.localhost/#k=a%20b");
+    } finally {
+      if (savedPortlessUrl === undefined) delete process.env.PORTLESS_URL;
+      else process.env.PORTLESS_URL = savedPortlessUrl;
+    }
   });
 });
 
@@ -90,14 +104,17 @@ describe("manager spawns pass a live env snapshot", () => {
     // Grab each Bun.spawn(...) call whose argv mentions a manager binary.
     // Capture from the call opening through the options object's closing `})`.
     const calls = src.match(
-      /Bun\.spawn\((?:\[[^\]]*\bm(?:gr)?\.bin[^\]]*\]|startArgv|installer),[\s\S]*?\}\)/g,
+      /Bun\.spawn\((?:\[[^\]]*\bm(?:gr)?\.bin[^\]]*\]|startArgv|installer|cmd),[\s\S]*?\}\)/g,
     );
-    expect(calls?.length).toBeGreaterThanOrEqual(7);
+    // Most manager commands go through runManagerCmd's single `Bun.spawn(cmd, …)`.
+    expect(calls?.length).toBeGreaterThanOrEqual(4);
     for (const call of calls!) {
       // Require a real liveEnv() env option, not just the substring "env:"
       // (which a comment inside the options object could satisfy).
+      // runManagerCmd also takes a caller's env (`opts.env ?? liveEnv()`);
+      // its one caller, the pm2 start, builds it on liveEnv() (pm2StartEnv).
       expect(call, `missing explicit env in: ${call.slice(0, 80)}`).toMatch(
-        /env: (?:\{\s*(?:\.\.\.)?)?liveEnv\(\)/,
+        /env: (?:opts\.env \?\? )?(?:\{\s*(?:\.\.\.)?)?liveEnv\(\)/,
       );
     }
   });
@@ -212,5 +229,208 @@ describe("probeDaemon", () => {
 
   it("treats a null port as down without dialling", async () => {
     expect((await probeDaemon(null, "tok", 1)).kind).toBe("down");
+  });
+});
+
+describe("serve without portless installed", () => {
+  it("warns once and keeps serving plain HTTP instead of exiting", async () => {
+    const home = await (
+      await import("fs/promises")
+    ).mkdtemp(path.join((await import("os")).tmpdir(), "ay-noportless-"));
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `const { cmdServe } = await import(${JSON.stringify(path.join(import.meta.dir, "serve.ts"))}); process.exit(await cmdServe(["--no-rust"]));`,
+      ],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          PATH: path.dirname(process.execPath),
+          AGENT_YES_PORTLESS_CHILD: "",
+          PORTLESS: "",
+        },
+      },
+    );
+    const exited = proc.exited.then(() => "exited");
+    const outcome = await Promise.race([exited, Bun.sleep(35000).then(() => "alive")]);
+    proc.kill();
+    const err = await new Response(proc.stderr).text();
+    expect(err).not.toContain("Portless is required");
+    expect(err.match(/Portless not found/g)?.length).toBe(1);
+    expect(outcome).toBe("alive");
+  }, 60000);
+});
+
+describe("managerRunStateArgv", () => {
+  const oxmgr = { id: "oxmgr" as const, bin: "/bin/oxmgr" };
+  const pm2 = { id: "pm2" as const, bin: "/bin/pm2" };
+  it("restarts the registered daemon by name under both managers", () => {
+    expect(managerRunStateArgv(oxmgr, "restart")).toEqual(["/bin/oxmgr", "restart", "agent-yes"]);
+    expect(managerRunStateArgv(pm2, "restart")).toEqual(["/bin/pm2", "restart", "agent-yes"]);
+  });
+  it("starts an existing oxmgr app via restart (oxmgr's start takes a command)", () => {
+    expect(managerRunStateArgv(oxmgr, "start")).toEqual(["/bin/oxmgr", "restart", "agent-yes"]);
+    expect(managerRunStateArgv(pm2, "start")).toEqual(["/bin/pm2", "start", "agent-yes"]);
+    expect(managerRunStateArgv(oxmgr, "stop")).toEqual(["/bin/oxmgr", "stop", "agent-yes"]);
+  });
+});
+
+describe("runManagerCmd", () => {
+  it("returns the exit code and captured stdout", async () => {
+    const r = await runManagerCmd(["sh", "-c", "echo hi; exit 3"], { capture: true });
+    expect(r).toEqual({ code: 3, stdout: "hi\n", timedOut: false });
+  });
+
+  it("kills a command that overruns its deadline instead of hanging", async () => {
+    const t0 = Date.now();
+    const r = await runManagerCmd(["sh", "-c", "sleep 30"], { timeoutMs: 200 });
+    expect(r.timedOut).toBe(true);
+    expect(r.code).toBe(MANAGER_TIMED_OUT);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+  });
+
+  it("does not wait on a pipe a grandchild still holds after the timeout", async () => {
+    const t0 = Date.now();
+    // The grandchild `sleep` inherits stdout and outlives the killed shell.
+    const r = await runManagerCmd(["sh", "-c", "sleep 30 & wait"], {
+      capture: true,
+      timeoutMs: 200,
+    });
+    expect(r.timedOut).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+  });
+
+  it("returns once the command exits even if a daemon it started holds stdout", async () => {
+    // `oxmgr list` / `pm2 jlist` cold-starting their daemon: the client exits 0,
+    // the daemon inherits the pipe and never closes it.
+    const t0 = Date.now();
+    const r = await runManagerCmd(["sh", "-c", "echo '[]'; sleep 30 &"], { capture: true });
+    expect(r).toEqual({ code: 0, stdout: "[]\n", timedOut: false });
+    expect(Date.now() - t0).toBeLessThan(5_000);
+  });
+
+  it("concatenates grandchild output written during the grace window on a shared pipe", async () => {
+    // Shared-pipe limitation: if a daemon writes to the inherited stdout within
+    // readUntilExit's grace window, those bytes land in stdout and callers
+    // parsing JSON must handle the parse error instead of assuming isolation.
+    const t0 = Date.now();
+    const r = await runManagerCmd(
+      ["sh", "-c", "echo '[]'; (sleep 0.1; echo started; sleep 30) &"],
+      {
+        capture: true,
+      },
+    );
+    expect(r).toEqual({ code: 0, stdout: "[]\nstarted\n", timedOut: false });
+    expect(() => JSON.parse(r.stdout)).toThrow();
+    expect(Date.now() - t0).toBeLessThan(5_000);
+  });
+
+  it("rejects and stops reading when captured stdout exceeds maxBytes", async () => {
+    await expect(
+      runManagerCmd(["sh", "-c", "printf '0123456789abcdef'; sleep 30"], {
+        capture: true,
+        maxBytes: 8,
+        timeoutMs: 2_000,
+      }),
+    ).rejects.toThrow(/stdout exceeded maxBytes \(8\)/);
+  });
+
+  it("reports a spawn failure as exit 1", async () => {
+    const r = await runManagerCmd(["/nonexistent/oxmgr-binary", "status"]);
+    expect(r).toEqual({ code: 1, stdout: "", timedOut: false });
+  });
+});
+
+describe("cmdServe unknown subcommand", () => {
+  it("fails fast instead of starting a foreground server", async () => {
+    const writes: string[] = [];
+    const orig = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((c: string | Uint8Array) => {
+      writes.push(String(c));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      expect(await cmdServe(["bogus-subcommand"])).toBe(2);
+    } finally {
+      process.stderr.write = orig;
+    }
+    expect(writes.join("")).toContain("unknown subcommand 'bogus-subcommand'");
+    expect(writes.join("")).toContain("restart");
+  });
+});
+
+// pm2 -> oxmgr migration: `ay serve install` reads a daemon still held by pm2
+// (args + forwarded env) so oxmgr re-creates the same daemon.
+describe("parsePm2Daemon", () => {
+  const jlist = (procs: unknown[]) => JSON.stringify(procs);
+  it("reads args (leading serve stripped), env and online status", () => {
+    const out = jlist([
+      { name: "other", pm2_env: { args: ["x"], status: "online" } },
+      {
+        name: "agent-yes",
+        pm2_env: {
+          args: ["serve", "--webrtc"],
+          status: "online",
+          env: { AGENT_YES_FOO: "1", N: 3 },
+        },
+      },
+    ]);
+    expect(parsePm2Daemon(out)).toEqual({
+      args: ["--webrtc"],
+      env: { AGENT_YES_FOO: "1" },
+      online: true,
+    });
+  });
+  it("drops the script path pm2 lists before serve (as some pm2 versions list it)", () => {
+    const out = jlist([
+      {
+        name: "agent-yes",
+        pm2_env: { args: ["/x/agent-yes.js", "serve", "--webrtc"], status: "online" },
+      },
+    ]);
+    expect(parsePm2Daemon(out)?.args).toEqual(["--webrtc"]);
+  });
+  it("reports a stopped daemon and missing args", () => {
+    expect(parsePm2Daemon(jlist([{ name: "agent-yes", pm2_env: { status: "stopped" } }]))).toEqual({
+      args: [],
+      env: {},
+      online: false,
+    });
+  });
+  it("returns null when absent or unparsable", () => {
+    expect(parsePm2Daemon(jlist([{ name: "other" }]))).toBeNull();
+    expect(parsePm2Daemon("not json")).toBeNull();
+    expect(parsePm2Daemon("{}")).toBeNull();
+  });
+});
+
+describe("shouldBootstrapOxmgrOverPm2", () => {
+  const base = {
+    resolved: "pm2" as const,
+    oxmgrPresent: false,
+    platform: "linux" as const,
+    env: {},
+  };
+  it("installs oxmgr when pm2 won only because oxmgr is absent", () => {
+    expect(shouldBootstrapOxmgrOverPm2(base)).toBe(true);
+    expect(shouldBootstrapOxmgrOverPm2({ ...base, platform: "darwin" })).toBe(true);
+  });
+  it("leaves oxmgr / no-manager / present-oxmgr cases alone", () => {
+    expect(shouldBootstrapOxmgrOverPm2({ ...base, resolved: "oxmgr" })).toBe(false);
+    expect(shouldBootstrapOxmgrOverPm2({ ...base, resolved: null })).toBe(false);
+    expect(shouldBootstrapOxmgrOverPm2({ ...base, oxmgrPresent: true })).toBe(false);
+  });
+  it("respects Windows, a forced manager and the bootstrap opt-out", () => {
+    expect(shouldBootstrapOxmgrOverPm2({ ...base, platform: "win32" })).toBe(false);
+    expect(shouldBootstrapOxmgrOverPm2({ ...base, env: { AGENT_YES_DAEMON_MANAGER: "pm2" } })).toBe(
+      false,
+    );
+    expect(shouldBootstrapOxmgrOverPm2({ ...base, env: { AGENT_YES_NO_PM_BOOTSTRAP: "1" } })).toBe(
+      false,
+    );
   });
 });

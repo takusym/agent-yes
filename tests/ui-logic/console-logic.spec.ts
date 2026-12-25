@@ -13,6 +13,10 @@ import {
   cpuPct,
   memPct,
   resLabel,
+  roomFailHint,
+  compareVersions,
+  hostVersionMark,
+  roomVersionMark,
   age,
   matches,
   nextIndex,
@@ -45,10 +49,20 @@ import {
   createInputSender,
   createFrameScheduler,
   createSettledFrameScheduler,
+  createAtlasGuard,
   isTransientTitle,
   promptGist,
   rowTitle,
 } from "../../lab/ui/console-logic.js";
+
+describe("createAtlasGuard", () => {
+  it("tolerates occasional new glyph pages but trips on a burst", () => {
+    const calm = createAtlasGuard(4, 1000);
+    for (let t = 0; t < 10_000; t += 400) expect(calm(t)).toBe(false);
+    const burst = createAtlasGuard(4, 1000);
+    expect([0, 10, 20, 30].map(burst)).toEqual([false, false, false, true]);
+  });
+});
 
 describe("createFrameScheduler", () => {
   it("coalesces a resize storm into at most one callback per frame", () => {
@@ -1460,5 +1474,84 @@ describe("cpuPct / memPct / resLabel — the room row's resource chip", () => {
 
   it("ignores hosts that have not reported yet instead of throwing", () => {
     expect(resLabel([null, undefined, host()]).label).toBe("cpu 50% · mem 50%");
+  });
+});
+
+// A saved room that never connects must say why on its row, not retry behind
+// a bare "offline" dot (a stale share link looked exactly like a slow host).
+describe("roomFailHint", () => {
+  it("names a stale link, a rotated room, an offline host, and a NAT problem", () => {
+    expect(roomFailHint("room rejected: room not open")?.label).toBe("not hosted");
+    expect(roomFailHint("room rejected: room not open")?.tip).toMatch(/ay serve status/);
+    expect(roomFailHint("room rejected: forbidden")?.label).toBe("link rejected");
+    expect(roomFailHint("no host in room")?.label).toBe("host offline");
+    expect(roomFailHint("no network path to host (ice checking)")?.tip).toMatch(/--ice-public-ip/);
+  });
+
+  it("is null for nothing or an error it cannot explain", () => {
+    expect(roomFailHint(null)).toBeNull();
+    expect(roomFailHint("")).toBeNull();
+    expect(roomFailHint("signaling closed")).toBeNull();
+  });
+});
+
+// Each share-room machine shows its agent-yes version, and an old one is marked.
+describe("host versions", () => {
+  it("orders versions like semver and gives null for anything else", () => {
+    expect(compareVersions("1.330.0", "1.330.0")).toBe(0);
+    expect(compareVersions("1.9.0", "1.330.0")).toBe(-1);
+    expect(compareVersions("1.330.0-beta.10", "1.330.0-beta.2")).toBe(1);
+    expect(compareVersions("1.330.0-beta.2", "1.330.0")).toBe(-1);
+    expect(compareVersions("1.330.0-1", "1.330.0-beta")).toBe(-1);
+    expect(compareVersions("1.330.0-beta", "1.330.0-beta.1")).toBe(-1);
+    expect(compareVersions("v1.330.1", "1.330.0+build.7")).toBe(1);
+    expect(compareVersions("", "1.330.0")).toBeNull();
+    expect(compareVersions(undefined, "1.330.0")).toBeNull();
+    expect(compareVersions("1.330", "1.330.0")).toBeNull();
+  });
+
+  it("marks a host older than the newest in its room, or than this page's build", () => {
+    const room = ["1.320.0", "1.330.0"];
+    expect(hostVersionMark("1.330.0", room)).toEqual({
+      label: "1.330.0",
+      old: false,
+      tip: "agent-yes 1.330.0",
+    });
+    const old = hostVersionMark("1.320.0", room)!;
+    expect(old).toMatchObject({ label: "1.320.0", old: true });
+    expect(old.tip).toMatch(/older than the newest host in this room \(1\.330\.0\)/);
+    expect(old.tip).toMatch(/bun add -g agent-yes@latest/);
+    const behindPage = hostVersionMark("1.330.0", room, "1.331.0")!;
+    expect(behindPage.old).toBe(true);
+    expect(behindPage.tip).toMatch(/this console's build \(1\.331\.0\)/);
+    // A page that is not newer, or does not know its version, changes nothing.
+    expect(hostVersionMark("1.330.0", room, "1.325.0")!.old).toBe(false);
+    expect(hostVersionMark("1.330.0", room, "")!.old).toBe(false);
+  });
+
+  it("shows nothing for a host whose version is unknown", () => {
+    expect(hostVersionMark("", ["1.330.0"])).toBeNull();
+    expect(hostVersionMark(undefined)).toBeNull();
+  });
+
+  it("sums up a room: its version or range, marked when any machine is old", () => {
+    expect(roomVersionMark([{ name: "alpha", ver: "1.330.0" }])).toEqual({
+      label: "1.330.0",
+      old: false,
+      tip: "alpha: agent-yes 1.330.0",
+    });
+    const mixed = roomVersionMark([
+      { name: "alpha", ver: "1.330.0" },
+      { name: "beta", ver: "1.320.0" },
+      { name: "gamma", ver: "" },
+    ])!;
+    expect(mixed.label).toBe("1.320.0–1.330.0");
+    expect(mixed.old).toBe(true);
+    expect(mixed.tip.split("\n")).toHaveLength(2);
+    expect(mixed.tip).toMatch(/^alpha: agent-yes 1\.330\.0\nbeta: agent-yes 1\.320\.0 is older/);
+    expect(roomVersionMark([{ name: "", ver: "1.330.0" }], "1.331.0")!.tip).toMatch(/^host: /);
+    expect(roomVersionMark([{ name: "alpha", ver: "" }])).toBeNull();
+    expect(roomVersionMark([])).toBeNull();
+    expect(roomVersionMark(null)).toBeNull();
   });
 });
