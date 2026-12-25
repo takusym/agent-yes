@@ -9,7 +9,10 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::warn;
+
+use crate::pid_store::{acquire_lock, RegistryLock};
 
 /// Raw PTY logs are an append-only capture that the reader renders by replaying
 /// the bytes through an xterm. That renderer only ever consumes the trailing
@@ -22,6 +25,15 @@ use tracing::warn;
 /// lock, so nothing else appends to the file while it happens.
 pub const COMPACT_KEEP_BYTES: u64 = 80 * 1024 * 1024;
 pub const COMPACT_TRIGGER_BYTES: u64 = 160 * 1024 * 1024;
+
+/// Hidden first argument of the detached helper that compresses one finished
+/// raw log (see `archive_raw_detached`). `main` answers it before anything else.
+pub const ARCHIVE_RAW_ARG: &str = "__archive-raw-log";
+
+/// Raw logs below this size are compressed before the wrapper exits: that takes
+/// a few milliseconds, less than a user notices.
+#[cfg(unix)]
+const DETACH_ARCHIVE_BYTES: u64 = 1024 * 1024;
 
 struct WriterState {
     file: Option<fs::File>,
@@ -123,6 +135,17 @@ impl LogWriter {
     /// Close the writer before archiving (also works on Windows). Preserve a
     /// lossless gzip replay whenever a terminal render cannot hold the history.
     pub fn finalize(&self, rendered: &str, preserve_raw: bool) -> std::io::Result<PathBuf> {
+        self.finalize_with(rendered, preserve_raw, archive_raw)
+    }
+
+    /// `finalize` with the step that compresses the replay chosen by the caller:
+    /// `archive_raw_detached` does not make it wait.
+    pub fn finalize_with(
+        &self,
+        rendered: &str,
+        preserve_raw: bool,
+        archive_raw: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<PathBuf> {
         let mut state = self
             .state
             .lock()
@@ -130,13 +153,20 @@ impl LogWriter {
         if let Some(file) = state.file.take() {
             file.sync_all()?;
         }
-        archive_log(
-            self.raw_log_path
-                .as_deref()
-                .ok_or_else(|| std::io::Error::other("no log path"))?,
-            rendered,
-            preserve_raw,
-        )
+        let raw = self
+            .raw_log_path
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("no log path"))?;
+        let preserve_raw = preserve_raw || rendered.trim().is_empty();
+        let target = write_rendered_log(raw, rendered, preserve_raw)?;
+        if !preserve_raw {
+            fs::remove_file(raw)?;
+        } else if let Err(e) = archive_raw(raw) {
+            // The rendered log is complete and the raw one still holds every
+            // byte; the next launch in this workspace compresses it.
+            warn!("Could not compress raw log {:?}: {}", raw, e);
+        }
+        Ok(target)
     }
 }
 
@@ -190,6 +220,14 @@ fn create_session_log(dir: &Path, pid: u32) -> std::io::Result<(fs::File, PathBu
     ))
 }
 
+/// Whether a raw log is named after its pid, as older builds did.
+fn is_pid_stem(raw: &Path) -> bool {
+    raw.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".raw.log"))
+        .is_some_and(|stem| stem.parse::<u32>().is_ok())
+}
+
 /// Legacy PID logs and timestamp logs both remain readable/recoverable.
 pub fn log_owner(path: &Path) -> Option<u32> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".raw.log")?;
@@ -201,26 +239,19 @@ pub fn log_owner(path: &Path) -> Option<u32> {
     record.get("pid")?.as_u64()?.try_into().ok()
 }
 
-/// Write replacements completely before deleting the raw bytes. Gzip retains
-/// every byte for alternate-screen and orphan sessions, whose full history
-/// cannot be reconstructed from a single terminal viewport.
-pub fn archive_log(raw: &Path, rendered: &str, preserve_raw: bool) -> std::io::Result<PathBuf> {
-    let raw_name = raw.to_string_lossy();
-    let base = raw_name
+/// The rendered log that belongs to a raw log.
+fn rendered_path(raw: &Path) -> std::io::Result<PathBuf> {
+    raw.to_string_lossy()
         .strip_suffix(".raw.log")
-        .ok_or_else(|| std::io::Error::other("not a raw log"))?;
-    let target = PathBuf::from(format!("{base}.log"));
-    let preserve_raw = preserve_raw || rendered.trim().is_empty();
+        .map(|base| PathBuf::from(format!("{base}.log")))
+        .ok_or_else(|| std::io::Error::other("not a raw log"))
+}
+
+/// Write the readable `<base>.log` completely before it gets its final name.
+fn write_rendered_log(raw: &Path, rendered: &str, raw_preserved: bool) -> std::io::Result<PathBuf> {
+    let target = rendered_path(raw)?;
     let mut text = String::new();
-    if preserve_raw {
-        let archive = PathBuf::from(format!("{raw_name}.gz"));
-        let tmp = archive.with_extension(format!("gz.{}.tmp", std::process::id()));
-        let mut input = fs::File::open(raw)?;
-        let output = fs::File::create(&tmp)?;
-        let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::default());
-        std::io::copy(&mut input, &mut encoder)?;
-        encoder.finish()?.sync_all()?;
-        fs::rename(&tmp, &archive)?;
+    if raw_preserved {
         text.push_str("[Final terminal view; complete terminal replay is preserved in the sibling .raw.log.gz file.]\n\n");
     }
     text.push_str(rendered);
@@ -230,12 +261,153 @@ pub fn archive_log(raw: &Path, rendered: &str, preserve_raw: bool) -> std::io::R
     output.sync_all()?;
     drop(output);
     fs::rename(&tmp, &target)?;
-    fs::remove_file(raw)?;
     Ok(target)
 }
 
-/// Recover logs whose wrapper could not finalize (kill, reboot, or old build).
+/// Write the complete `<raw>.gz` next to `raw`. Gzip retains every byte for
+/// alternate-screen and orphan sessions, whose full history cannot be
+/// reconstructed from a single terminal viewport. The raw log is only read, so
+/// a kill at any point loses nothing: it leaves a temp file that
+/// `compact_orphan_logs` sweeps.
+fn gzip_raw_log(raw: &Path, lock: &RegistryLock) -> std::io::Result<()> {
+    let archive = PathBuf::from(format!("{}.gz", raw.to_string_lossy()));
+    let tmp = archive.with_extension(format!("gz.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut input = fs::File::open(raw)?;
+        let before = input.metadata()?;
+        let output = fs::File::create(&tmp)?;
+        // Fast: terminal output comes out about a tenth larger than at the
+        // default level in about an eighth of the time, which is also the time
+        // in which the process can be killed.
+        let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::fast());
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut refreshed = Instant::now();
+        loop {
+            let n = match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            encoder.write_all(&buf[..n])?;
+            if refreshed.elapsed() > Duration::from_secs(2) {
+                lock.refresh();
+                refreshed = Instant::now();
+            }
+        }
+        encoder.finish()?.sync_all()?;
+        // Pruned, truncated or appended to while we read it: not a replacement.
+        let after = fs::metadata(raw)?;
+        if (after.len(), after.modified()?) != (before.len(), before.modified()?) {
+            return Err(std::io::Error::other("raw log changed while archiving"));
+        }
+        fs::rename(&tmp, &archive)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Replace a finished raw log with its gzip, in this process.
+pub fn archive_raw(raw: &Path) -> std::io::Result<()> {
+    let lock = acquire_lock(raw)
+        .ok_or_else(|| std::io::Error::other("raw log is locked by another process"))?;
+    gzip_raw_log(raw, &lock)?;
+    fs::remove_file(raw)
+}
+
+/// Like `archive_raw`, but a large log is compressed by a detached copy of this
+/// binary, so the user gets the shell prompt back (or the agent its restart) at
+/// once. Only for the `agent-yes` binary, whose `main` answers
+/// `ARCHIVE_RAW_ARG`.
+pub fn archive_raw_detached(raw: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if fs::metadata(raw)?.len() >= DETACH_ARCHIVE_BYTES {
+        match spawn_archive_helper(raw) {
+            Ok(()) => return Ok(()),
+            Err(e) => warn!("Could not start the log archive helper: {}", e),
+        }
+    }
+    archive_raw(raw)
+}
+
+/// Start the helper in its own session with null stdio, so neither the terminal
+/// closing nor a kill of the wrapper's process group reaches it, and it keeps
+/// neither open. Forks twice: the wrapper may go on to run a restarted agent
+/// and must not collect a zombie.
+#[cfg(unix)]
+fn spawn_archive_helper(raw: &Path) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    // On Linux this names the running binary even after an upgrade replaced it
+    // on disk; another version might take the argument for a prompt.
+    #[cfg(target_os = "linux")]
+    let exe = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg0("agent-yes")
+        .arg(ARCHIVE_RAW_ARG)
+        .arg(std::path::absolute(raw)?)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: the hook runs in the forked child before exec and only makes
+    // async-signal-safe calls (setsid, fork, _exit).
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            match libc::fork() {
+                -1 => Err(std::io::Error::last_os_error()),
+                0 => Ok(()),
+                _ => libc::_exit(0),
+            }
+        });
+    }
+    cmd.spawn()?.wait()?;
+    Ok(())
+}
+
+/// A temp file of an archive whose writer was killed: `<log>.<pid>.tmp`. A live
+/// writer keeps touching its file, so an old one is abandoned even when its pid
+/// now names another process.
+fn is_abandoned_tmp(path: &Path) -> bool {
+    let Some((log, pid)) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .and_then(|name| name.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return false;
+    };
+    if !log.ends_with(".raw.log.gz") && !log.ends_with(".log") {
+        return false;
+    }
+    let min_age = if crate::pid_store::is_process_alive(pid) {
+        Duration::from_secs(60 * 60)
+    } else {
+        Duration::from_secs(60)
+    };
+    fs::symlink_metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > min_age)
+}
+
+/// Recover logs whose wrapper could not finalize (kill, reboot, or old build)
+/// or whose archive helper was killed, and sweep the temp files those left.
 /// Only the current workspace is scanned; alive or recently-written logs stay.
+/// May be killed at any point (the wrapper runs it on a background thread):
+/// the raw log goes last.
 pub fn compact_orphan_logs(cwd: &str) {
     let dir = Path::new(cwd).join(".agent-yes");
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -243,13 +415,25 @@ pub fn compact_orphan_logs(cwd: &str) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if is_abandoned_tmp(&path) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
         let Some(pid) = log_owner(&path) else {
             continue;
         };
-        if crate::pid_store::is_process_alive(pid) {
+        let Ok(rendered) = rendered_path(&path) else {
+            continue;
+        };
+        // A timestamp log with a rendered sibling was closed by its wrapper, so
+        // the pid says nothing: it may be a wrapper that restarted its agent,
+        // or another process by now. A legacy PID stem can be shared by two
+        // sessions, so there the pid still decides.
+        let closed = rendered.exists() && !is_pid_stem(&path);
+        if !closed && crate::pid_store::is_process_alive(pid) {
             continue;
         }
-        let Some(_lock) = crate::pid_store::acquire_lock(&path) else {
+        let Some(lock) = acquire_lock(&path) else {
             continue;
         };
         let Ok(before) = fs::symlink_metadata(&path) else {
@@ -260,17 +444,25 @@ pub fn compact_orphan_logs(cwd: &str) {
                 .modified()
                 .ok()
                 .and_then(|t| t.elapsed().ok())
-                .is_none_or(|age| age < std::time::Duration::from_secs(300))
+                .is_none_or(|age| age < Duration::from_secs(300))
         {
             continue;
         }
-        // Orphan logs have no reliable dimensions/exit record. Keep a lossless
-        // replay instead of guessing a destructive terminal rendering.
-        match archive_log(&path, "Exit details unavailable (orphaned log).\n", true) {
-            Ok(rendered) => {
-                crate::pid_store::PidStore::new().repoint_log(&path, &rendered);
-                tracing::info!("Compacted orphan log {:?}", path);
+        let result = (|| {
+            // Keep the render of a session that did finalize. Otherwise there
+            // are no reliable dimensions/exit record: say so instead of guessing
+            // a terminal rendering. The gzip replay is lossless either way.
+            if !rendered.exists() {
+                write_rendered_log(&path, "Exit details unavailable (orphaned log).\n", true)?;
             }
+            gzip_raw_log(&path, &lock)?;
+            // Repoint before the raw log goes, so the index never names a
+            // missing file.
+            crate::pid_store::PidStore::new().repoint_log(&path, &rendered);
+            fs::remove_file(&path)
+        })();
+        match result {
+            Ok(()) => tracing::info!("Compacted orphan log {:?}", path),
             Err(e) => warn!("Could not compact orphan log {:?}: {}", path, e),
         }
     }
@@ -356,6 +548,120 @@ mod tests {
         decoder.read_to_string(&mut recovered).unwrap();
         assert_eq!(recovered, bytes);
         assert!(fs::read_to_string(rendered).unwrap().contains("last frame"));
+    }
+
+    /// Runs `f` with AGENT_YES_HOME pointing at a scratch dir.
+    fn with_temp_home(f: impl FnOnce(&Path)) {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("AGENT_YES_HOME");
+        std::env::set_var("AGENT_YES_HOME", home.path());
+        f(home.path());
+        match prev {
+            Some(v) => std::env::set_var("AGENT_YES_HOME", v),
+            None => std::env::remove_var("AGENT_YES_HOME"),
+        }
+    }
+
+    fn backdate(path: &Path, secs: u64) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn gunzip(raw: &Path) -> Vec<u8> {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(format!("{}.gz", raw.display())).unwrap())
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_replay_left_raw_keeps_its_render_when_the_orphan_pass_archives_it() {
+        with_temp_home(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().to_str().unwrap();
+            // Our own, live pid: a wrapper that restarted its agent in place.
+            let writer = LogWriter::new(std::process::id(), cwd);
+            writer.write("complete replay");
+            let raw = writer.raw_log_path.clone().unwrap();
+            backdate(&raw, 600);
+            compact_orphan_logs(cwd);
+            assert!(
+                raw.exists(),
+                "a log without a render is still being written"
+            );
+
+            let helper_killed = |_: &Path| Err(std::io::Error::other("killed"));
+            let rendered = writer
+                .finalize_with("last frame", true, helper_killed)
+                .unwrap();
+            assert_eq!(fs::read(&raw).unwrap(), b"complete replay");
+            backdate(&raw, 1);
+            compact_orphan_logs(cwd);
+            assert!(raw.exists(), "a recent log belongs to its helper");
+
+            backdate(&raw, 600);
+            compact_orphan_logs(cwd);
+            assert!(!raw.exists());
+            assert_eq!(gunzip(&raw), b"complete replay");
+            assert!(fs::read_to_string(rendered).unwrap().contains("last frame"));
+        });
+    }
+
+    #[test]
+    fn orphan_pass_repoints_the_record_of_a_killed_wrapper() {
+        with_temp_home(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let logs = dir.path().join(".agent-yes");
+            fs::create_dir(&logs).unwrap();
+            let raw = logs.join("999999.raw.log");
+            fs::write(&raw, "killed").unwrap();
+            backdate(&raw, 600);
+            let store = crate::pid_store::PidStore::new();
+            store.register(999999, "claude", None, "/repo/alpha", raw.to_str());
+            compact_orphan_logs(dir.path().to_str().unwrap());
+            assert_eq!(gunzip(&raw), b"killed");
+            let rendered = logs.join("999999.log");
+            assert!(fs::read_to_string(&rendered)
+                .unwrap()
+                .contains("Exit details unavailable"));
+            assert_eq!(
+                store.read_all().unwrap()[0].log_file.as_deref(),
+                rendered.to_str()
+            );
+        });
+    }
+
+    #[test]
+    fn orphan_pass_sweeps_only_abandoned_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join(".agent-yes");
+        fs::create_dir(&logs).unwrap();
+        let me = std::process::id();
+        let file = |name: String, age: u64| {
+            let path = logs.join(name);
+            fs::write(&path, "partial").unwrap();
+            backdate(&path, age);
+            path
+        };
+        let gone = [
+            file("1111.raw.log.gz.999999.tmp".into(), 120),
+            file("1111.log.999999.tmp".into(), 120),
+            file(format!("2222.raw.log.gz.{me}.tmp"), 7200), // reused pid
+        ];
+        let kept = [
+            file("3333.raw.log.gz.999999.tmp".into(), 1),
+            file(format!("4444.raw.log.gz.{me}.tmp"), 120),
+            file("notes.999999.tmp".into(), 7200),
+        ];
+        compact_orphan_logs(dir.path().to_str().unwrap());
+        assert!(gone.iter().all(|p| !p.exists()));
+        assert!(kept.iter().all(|p| p.exists()));
     }
 
     #[test]

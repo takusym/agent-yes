@@ -175,6 +175,18 @@ fn warn_cwd_passthrough() {
 /// before). Decided before the tokio runtime exists, while the process has
 /// one thread.
 fn main() -> Result<()> {
+    // The detached helper an exiting runner leaves behind for a large log.
+    let mut helper_args = std::env::args_os().skip(1);
+    if helper_args
+        .next()
+        .is_some_and(|a| a == log_files::ARCHIVE_RAW_ARG)
+    {
+        let archived = helper_args
+            .next()
+            .is_some_and(|raw| log_files::archive_raw(raw.as_ref()).is_ok());
+        std::process::exit(if archived { 0 } else { 1 });
+    }
+
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     use front_door_os::{Checked, Role};
     match front_door_os::role() {
@@ -715,8 +727,6 @@ async fn run_agent(mut args: CliArgs, cwd: &str) -> Result<i32> {
 
     // Clean up stale PID records on startup
     let pid_store = PidStore::new();
-    // Directory-based recovery also finds files whose registry rows were pruned.
-    log_files::compact_orphan_logs(cwd);
     pid_store.prune_old_logs();
     pid_store.clean_stale();
     // ...then recover any agent that a PRIOR clean_stale dropped while it was
@@ -753,6 +763,7 @@ async fn run_agent(mut args: CliArgs, cwd: &str) -> Result<i32> {
     // spinning forever.
     let mut fast_failures: u32 = 0;
     let mut is_initial_launch = true;
+    let mut orphan_logs_cwd = Some(cwd.to_string());
 
     // In-place restart state. A marker left by a dead process that had our pid
     // number must never trigger a respawn, so start from a clean slate. The
@@ -870,6 +881,16 @@ async fn run_agent(mut args: CliArgs, cwd: &str) -> Result<i32> {
             stable_agent_id.clone(),
         );
         webhook::notify("RUNNING", launch_prompt.unwrap_or(""), cwd);
+
+        // Directory-based recovery also finds files whose registry rows were
+        // pruned. It gzips whole logs, so it runs beside the agent. A plain
+        // thread, not spawn_blocking: the runtime waits for blocking tasks at
+        // shutdown, while this one may die with the process at any point.
+        if let Some(cwd) = orphan_logs_cwd.take() {
+            let _ = std::thread::Builder::new()
+                .name("orphan-logs".into())
+                .spawn(move || log_files::compact_orphan_logs(&cwd));
+        }
 
         // Sample where the agent's shells actually work (workdir_sampler.rs);
         // stops when this iteration's loop ends.

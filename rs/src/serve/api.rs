@@ -9,6 +9,7 @@
 use crate::pid_store::{is_process_alive, PidRecord};
 use crate::serve::host_stats;
 use crate::serve::log_cache::{LogCache, Version};
+use crate::stream::state::{resume_stream_snapshot, CostScan, StreamSnapshot};
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -510,13 +511,36 @@ fn git_status(cwd: Option<&str>) -> Value {
     stale
 }
 
+/// The state of a stream agent, one read per version of its event log. A
+/// session that reports no cost made every poll search the whole log for one;
+/// the carried-over scan reads only what was appended.
+fn stream_snapshot(r: &PidRecord) -> StreamSnapshot {
+    static CACHE: LogCache<(StreamSnapshot, CostScan)> = LogCache::new();
+    let path = crate::stream::state::event_file_for(r.log_file.as_deref(), &r.cwd, r.pid);
+    let Some(key) = path.to_str() else {
+        return crate::stream::state::read_stream_snapshot(r);
+    };
+    // Stat first, read second: a line appended in between is read now and
+    // changes the version, so the next poll looks again.
+    let Some(version) = file_version(key) else {
+        return crate::stream::state::read_stream_snapshot(r);
+    };
+    if let Some((snap, _)) = CACHE.get(key, version) {
+        return snap;
+    }
+    let mut scan = CACHE.get_any(key).map(|(_, scan)| scan).unwrap_or_default();
+    let snap = resume_stream_snapshot(r, &mut scan);
+    CACHE.put(key, version, (snap.clone(), scan));
+    snap
+}
+
 /// One /api/ls entry: the raw record plus the derived fields the console reads.
 fn with_meta(r: &PidRecord) -> Value {
     let alive = is_process_alive(r.pid);
     let exited = r.status == "exited" || !alive;
     let is_stream = crate::stream::state::is_stream_record(r);
     let stream_snap = if is_stream {
-        Some(crate::stream::state::read_stream_snapshot(r))
+        Some(stream_snapshot(r))
     } else {
         None
     };

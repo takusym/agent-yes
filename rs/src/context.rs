@@ -901,7 +901,11 @@ impl AgentContext {
         } else {
             self.vterm.dump_scrollback()
         };
-        match self.log_writer.finalize(&rendered, self.used_alt_screen) {
+        match self.log_writer.finalize_with(
+            &rendered,
+            self.used_alt_screen,
+            crate::log_files::archive_raw_detached,
+        ) {
             Ok(path) => Some(path.to_string_lossy().to_string()),
             Err(e) => {
                 warn!("Failed to archive session log: {}", e);
