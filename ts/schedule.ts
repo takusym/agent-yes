@@ -1,8 +1,13 @@
+import { realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { parseStore, storeFile } from "./schedules.ts";
 import { createHash } from "node:crypto";
 import { SUPPORTED_CLIS } from "./SUPPORTED_CLIS.ts";
 import { resolveSpawnCwd } from "./workspaceConfig.ts";
 import { ensureBootAutostart } from "./oxmgrService.ts";
-import { ensureNodeRuntime, liveEnv } from "./nodeRuntime.ts";
+import { ensureNodeRuntime, liveEnv, resolveOxmgrBin } from "./nodeRuntime.ts";
+import { ayScriptOnPath } from "./ayScript.ts";
+import { nativeRoot, staleScheduleLines, type StoredSchedule } from "./nativeMigration.ts";
 
 // `ay schedule` — run an agent on a recurring schedule via oxmgr's cron support.
 // A scheduled job runs once immediately AND on every cron tick (with
@@ -28,30 +33,134 @@ export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * The `ay` a new schedule stores for bun to run: the JavaScript entry behind
+ * the `ay` on PATH, by its real path. Not the link in a bin directory: where
+ * `ay` is the native command, that link leads to a file bun cannot run, and
+ * the stored command has to outlive the next update either way. undefined
+ * when no `ay` is on PATH. (`lookup` and `realpath` are replaceable in tests.)
+ */
+export function scheduleEntry(
+  lookup: () => string | undefined = ayScriptOnPath,
+  realpath: (file: string) => string = realpathSync,
+): string | undefined {
+  const found = lookup();
+  if (found === undefined) return undefined;
+  try {
+    return realpath(found);
+  } catch {
+    return found;
+  }
+}
+
+/**
+ * The schedules `ay schedule` registered, as oxmgr keeps them: each one's
+ * name and the words of its command. Read from oxmgr's state file, so that
+ * asking starts nothing (see oxmgrStoredCommands in ts/serve.ts).
+ */
+export async function storedSchedules(statePath?: string): Promise<StoredSchedule[]> {
+  const { oxmgrStoredCommands } = await import("./serve.ts");
+  return (await oxmgrStoredCommands(statePath)).filter(({ name }) => name.startsWith(SCHED_PREFIX));
+}
+
+/**
+ * Say, on stderr, which schedules still start `ay` through bun although `ay`
+ * is a native file now (ts/nativeMigration.ts): they no longer run. Only in
+ * the packed native package (`nativeRoot`), as ts/cli.ts gates `migrateOnce`:
+ * in a package without a launcher no schedule can be stale, and the check
+ * would load ts/serve.ts and read oxmgr's state file for nothing.
+ */
+export async function sayStaleSchedules(
+  root: () => string | null = nativeRoot,
+  read: () => Promise<StoredSchedule[]> = storedSchedules,
+  write: (text: string) => void = (text) => process.stderr.write(text),
+): Promise<void> {
+  try {
+    if (root() === null) return;
+    const lines = staleScheduleLines(await read());
+    if (lines.length > 0) write(lines.join("\n") + "\n");
+  } catch {
+    // Saying it is extra: the command's own result stands.
+  }
+}
+
 function schedName(explicit: string | undefined, cli: string, key: string): string {
   if (explicit) return explicit.startsWith(SCHED_PREFIX) ? explicit : SCHED_PREFIX + explicit;
   return SCHED_PREFIX + cli + "-" + createHash("sha1").update(key).digest("hex").slice(0, 6);
 }
 
-async function run(cmd: string[], capture = false): Promise<{ code: number; out: string }> {
+async function run(cmd: string[]): Promise<{ code: number }> {
   // env: liveEnv() — oxmgr's global bin is a `#!/usr/bin/env node` script, and
   // ensureNodeRuntime's shim PATH prepend only reaches children given the LIVE
   // process.env (Bun.spawn's implicit inheritance uses the startup environ).
   const p = Bun.spawn(cmd, {
     stdin: "ignore",
-    stdout: capture ? "pipe" : "inherit",
-    stderr: capture ? "pipe" : "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
     env: liveEnv(),
   });
-  const out = capture ? await new Response(p.stdout).text() : "";
-  return { code: (await p.exited) ?? 1, out };
+  return { code: (await p.exited) ?? 1 };
+}
+
+/** The read-only timetable shared by the CLI and device sync. Process manager
+ * records also contain command arguments and environment; only project times and names. */
+export async function scheduleSummary() {
+  const file = await readFile(storeFile(), "utf8").catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  const reminders = parseStore(file).entries.map(({ name, cron, tz, enabled }) => ({
+    name,
+    cron,
+    tz,
+    enabled,
+  }));
+  const ox = Bun.which("oxmgr");
+  if (!ox) return reminders;
+  await ensureNodeRuntime();
+  // Use runManagerCmd (bounded by child exit + grace, not EOF): when
+  // `oxmgr list --json` cold-starts its daemon, the daemon inherits stdout
+  // and keeps the pipe open past client exit, which made `execFile` hit its
+  // 3 s timeout.
+  const { runManagerCmd } = await import("./serve.ts");
+  const res = await runManagerCmd([ox, "list", "--json"], {
+    capture: true,
+    timeoutMs: 3000,
+    maxBytes: 8 * 1024 * 1024,
+  });
+  if (res.timedOut || res.code !== 0) {
+    throw new Error(res.timedOut ? "oxmgr list timed out" : `oxmgr list exited ${res.code}`);
+  }
+  const rows: { name?: string; cron_restart?: string; desired_state?: string }[] = JSON.parse(
+    res.stdout,
+  );
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return [
+    ...rows.flatMap((row) =>
+      typeof row?.name === "string" &&
+      row.name.startsWith(SCHED_PREFIX) &&
+      typeof row.cron_restart === "string"
+        ? [{ name: row.name, cron: row.cron_restart, tz, enabled: row.desired_state !== "stopped" }]
+        : [],
+    ),
+    ...reminders,
+  ];
 }
 
 export async function cmdSchedule(rest: string[]): Promise<number> {
+  if ((rest[0] === "list" || rest[0] === "ls") && rest[1] === "--json") {
+    try {
+      console.log(JSON.stringify(await scheduleSummary()));
+      return 0;
+    } catch {
+      console.error("ay schedule: timetable unavailable");
+      return 1;
+    }
+  }
   // On a bun-only box oxmgr's `#!/usr/bin/env node` launcher needs the node→bun
   // shim before ANY oxmgr call below can exec (same fix as serve-install).
   await ensureNodeRuntime();
-  const oxmgrBin = Bun.which("oxmgr");
+  const oxmgrBin = resolveOxmgrBin();
   if (!oxmgrBin) {
     process.stderr.write(
       "ay schedule: oxmgr not found\n" +
@@ -68,7 +177,7 @@ export async function cmdSchedule(rest: string[]): Promise<number> {
       `Usage:\n` +
         `  ay schedule <when> <cli> [--cwd DIR] [--name N] [-- <prompt>]\n` +
         `                                    schedule a recurring agent\n` +
-        `  ay schedule list                  list scheduled agents\n` +
+        `  ay schedule list                  list scheduled agents (--json for timetable metadata)\n` +
         `  ay schedule remove <name>         remove one\n\n` +
         `<when> is a daily HH:MM (e.g. 10:00) or a 5-field cron ("0 10 * * *").\n` +
         `The agent runs once now and then on every tick, and survives reboot.\n\n` +
@@ -85,6 +194,7 @@ export async function cmdSchedule(rest: string[]): Promise<number> {
     // the shared store's `ay cron` reminders (one listing for both: ay schedules ls)
     process.stdout.write(`\nay cron reminders (fired by the scheduler daemon):\n`);
     await (await import("./schedulesCli.ts")).cmdCron(["ls"]);
+    await sayStaleSchedules();
     return code;
   }
 
@@ -131,7 +241,7 @@ export async function cmdSchedule(rest: string[]): Promise<number> {
   // Absolute interpreter + bin: oxmgr's daemon PATH may lack ~/.bun/bin. Quote
   // every piece — oxmgr shell-parses the command, so a space in the interpreter
   // path, the ay path, or the prompt would otherwise split into bogus args.
-  const ayBin = Bun.which("ay");
+  const ayBin = scheduleEntry();
   const ayInvoke = ayBin ? `${shellQuote(process.execPath)} ${shellQuote(ayBin)}` : "ay";
   const agentCmd = `${ayInvoke} ${cli}${prompt ? ` -- ${shellQuote(prompt)}` : ""}`;
   const name = schedName(nameFlag, cli, cron + "\0" + prompt + "\0" + cwd);
@@ -169,5 +279,6 @@ export async function cmdSchedule(rest: string[]): Promise<number> {
       `\n  ay schedule list                     # all scheduled agents\n` +
       `  ay schedule remove ${name.slice(SCHED_PREFIX.length)}\n`,
   );
+  await sayStaleSchedules();
   return 0;
 }

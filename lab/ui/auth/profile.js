@@ -1,3 +1,5 @@
+import { clearDeviceCopies } from "../w/sync-storage.js";
+
 const API = "/api/auth";
 
 export function safeReturnTo(value, origin = location.origin) {
@@ -22,7 +24,7 @@ export function initials(name) {
     .toUpperCase();
 }
 
-async function authRequest(path, body) {
+async function authRequest(path, body, retried = false) {
   const response = await fetch(API + path, {
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
@@ -30,6 +32,12 @@ async function authRequest(path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store",
   });
+  // Rate limited: wait the server's hint once (capped) instead of failing.
+  if (response.status === 429 && !retried) {
+    const wait = Math.min(Number(response.headers.get("x-retry-after")) || 2, 15);
+    await new Promise((r) => setTimeout(r, wait * 1000));
+    return authRequest(path, body, true);
+  }
   const data = await response.json().catch(() => null);
   if (!response.ok) throw new Error("Authentication is temporarily unavailable. Please try again.");
   return data;
@@ -59,6 +67,8 @@ export async function signOut() {
   } catch {
     throw new Error("Sign-out could not be confirmed. Please try again.");
   }
+  clearDeviceCopies();
+  localStorage.setItem("ay.peerSignout", String(Date.now()));
   window.dispatchEvent(new Event("ay-auth-changed"));
 }
 
@@ -122,9 +132,11 @@ export async function mountProfile(host) {
     );
     const profile = element("a", "ay-account-item", "Your profile");
     profile.href = "/auth/";
+    const webhooks = element("a", "ay-account-item", "Webhooks · Experimental");
+    webhooks.href = "/webhooks/";
     const logout = element("button", "ay-account-item", "Sign out");
     logout.type = "button";
-    panel.append(identity, profile, logout);
+    panel.append(identity, profile, webhooks, logout);
     content.replaceChildren(trigger, panel);
     close = () => {
       panel.hidden = true;
@@ -145,7 +157,10 @@ export async function mountProfile(host) {
     panel.addEventListener("keydown", (event) => {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
-        (document.activeElement === profile ? logout : profile).focus();
+        const items = [profile, webhooks, logout];
+        const at = Math.max(0, items.indexOf(document.activeElement));
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        items[(at + delta + items.length) % items.length].focus();
       }
     });
     logout.addEventListener("click", async () => {

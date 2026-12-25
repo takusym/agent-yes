@@ -274,9 +274,12 @@ watches for this itself, independent of notifyd:
   export AGENT_YES_ON_NEEDS_INPUT='ay send <orchestrator-id> "pid $AY_ALERT_PID waits at a prompt: $AY_ALERT_QUESTION"'
   ```
 
-Senders see it too: `ay send` to an agent at a prompt still parks the message
-(it is delivered once the prompt clears) but exits **6** instead of 4, names the
-prompt as the reason, and prints the `ay select <pid> <N>` that unblocks it.
+## Sending to an unanswered prompt
+
+When a permission or selection menu blocks delivery, `ay send` parks the
+message and exits with code **6**. Its diagnostic identifies the prompt and
+shows the `ay select <pid> <N>` command for answering it. The parked message
+can proceed when the prompt clears. Other parked sends use exit code 4.
 
 ## Known limitations (tracked as follow-ups)
 

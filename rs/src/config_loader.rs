@@ -22,6 +22,11 @@ pub enum RegexSource {
         pattern: String,
         #[serde(default)]
         flags: Option<String>,
+        #[serde(default)]
+        raw: bool,
+        /// Full-screen matching opt-in (consumed by the TypeScript runtime).
+        #[serde(default, rename = "fullScreen")]
+        full_screen: bool,
     },
 }
 
@@ -127,6 +132,10 @@ pub struct CliConfigOverride {
     /// disables the check — appropriate for CLIs that don't animate a spinner.
     #[serde(default)]
     pub unresponsive_timeout_ms: Option<u64>,
+    /// Wait out an account quota cap instead of leaving the agent parked on it
+    /// (see quota_wait.rs). Absent = off.
+    #[serde(default)]
+    pub quota_wait: Option<bool>,
 }
 
 /// Install configuration override
@@ -231,6 +240,7 @@ impl CliConfigOverride {
             needs_input,
             scrolled_up,
             unresponsive_timeout_ms,
+            quota_wait,
         } = other;
 
         if let Some(install) = install {
@@ -332,6 +342,9 @@ impl CliConfigOverride {
         }
         if unresponsive_timeout_ms.is_some() {
             self.unresponsive_timeout_ms = unresponsive_timeout_ms;
+        }
+        if quota_wait.is_some() {
+            self.quota_wait = quota_wait;
         }
     }
 }
@@ -492,6 +505,8 @@ mod tests {
         RegexSource::Structured {
             pattern: pattern.to_string(),
             flags: Some(flags.to_string()),
+            raw: false,
+            full_screen: false,
         }
     }
 
@@ -710,6 +725,7 @@ logsDir: /custom/logs
                 needs_input: Some(vec![pattern("old-needs-input")]),
                 scrolled_up: None,
                 unresponsive_timeout_ms: Some(1000),
+                quota_wait: None,
             },
         );
 
@@ -753,6 +769,7 @@ logsDir: /custom/logs
                 needs_input: Some(vec![pattern("new-needs-input")]),
                 scrolled_up: None,
                 unresponsive_timeout_ms: Some(2000),
+                quota_wait: Some(true),
             },
         );
 
@@ -808,6 +825,7 @@ logsDir: /custom/logs
         assert_eq!(t.wedge_timeout_secs, Some(2222));
         assert_eq!(t.needs_input, Some(vec![pattern("new-needs-input")]));
         assert_eq!(t.unresponsive_timeout_ms, Some(2000));
+        assert_eq!(t.quota_wait, Some(true));
         assert!(t.typing_respond.as_ref().unwrap().contains_key("y"));
         assert!(t.typing_respond.as_ref().unwrap().contains_key("1"));
     }
@@ -996,22 +1014,32 @@ logsDir: /custom/logs
 // shipped `needsInput`/`working` patterns without pulling in the whole runtime.
 
 pub fn compile_regex_list(sources: Option<Vec<RegexSource>>) -> Result<Vec<Regex>> {
+    compile_screen_patterns(sources, false)
+}
+
+pub fn compile_screen_patterns(
+    sources: Option<Vec<RegexSource>>,
+    line_anchors: bool,
+) -> Result<Vec<Regex>> {
     sources
         .unwrap_or_default()
         .into_iter()
-        .map(compile_regex)
+        .map(|source| compile_regex(source, line_anchors))
         .collect()
 }
 
-fn compile_regex(source: RegexSource) -> Result<Regex> {
+fn compile_regex(source: RegexSource, line_anchors: bool) -> Result<Regex> {
     let (pattern, flags) = match source {
         RegexSource::Pattern(pattern) => (pattern, None),
-        RegexSource::Structured { pattern, flags } => (pattern, flags),
+        RegexSource::Structured { pattern, flags, .. } => (pattern, flags),
     };
 
     let inline_flags = compile_inline_flags(flags.as_deref().unwrap_or(""))?;
     let compiled = format!("{}{}", inline_flags, pattern);
-    Regex::new(&compiled).with_context(|| format!("Invalid regex pattern '{}'", pattern))
+    regex::RegexBuilder::new(&compiled)
+        .multi_line(line_anchors)
+        .build()
+        .with_context(|| format!("Invalid regex pattern '{}'", pattern))
 }
 
 fn compile_inline_flags(flags: &str) -> Result<String> {

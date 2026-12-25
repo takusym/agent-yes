@@ -89,14 +89,117 @@ fn home() -> Result<PathBuf> {
     dirs::home_dir().context("cannot resolve home directory")
 }
 
-/// Absolute path to the running `ayrs` binary — launchd/systemd get no PATH
-/// worth relying on, so the unit must name the executable outright.
+/// Logical command name for service registration: `"ayrs"` when invoked as
+/// `ayrs`, otherwise `"ay"` (covering `ay`, `agent-yes`, `agent-yes-native`).
+fn logical_command_name(argv0: Option<&str>, current_exe: &std::path::Path) -> &'static str {
+    let stem = argv0
+        .filter(|s| !s.is_empty())
+        .and_then(|s| std::path::Path::new(s).file_stem())
+        .or_else(|| current_exe.file_stem())
+        .and_then(|s| s.to_str());
+    if stem.is_some_and(|s| s.eq_ignore_ascii_case("ayrs")) {
+        "ayrs"
+    } else {
+        "ay"
+    }
+}
+
+/// True when `path` points into a versioned or package-internal location
+/// (rustify cache, pnpm store, `node_modules`, or `agent-yes-native`) that can
+/// disappear or go stale across upgrades.
+fn is_ephemeral_exe_path(path: &std::path::Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    if norm.contains("/cache/bin/") || norm.starts_with("cache/bin/") {
+        return true;
+    }
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let s = os.to_string_lossy();
+            if s.eq_ignore_ascii_case("node_modules")
+                || s.eq_ignore_ascii_case(".pnpm")
+                || s.starts_with("commands-")
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if stem.eq_ignore_ascii_case("agent-yes-native") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_stable_on_path(cmd: &str, path_env: &std::ffi::OsStr) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates = [format!("{cmd}.exe"), format!("{cmd}.cmd"), cmd.to_string()];
+    #[cfg(not(windows))]
+    let candidates = [cmd.to_string()];
+
+    for dir in std::env::split_paths(path_env) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if !is_ephemeral_exe_path(&candidate) && is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_service_exe(
+    current_exe: &std::path::Path,
+    argv0: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> String {
+    if is_ephemeral_exe_path(current_exe) {
+        let cmd = logical_command_name(argv0, current_exe);
+        if let Some(path_env) = path_env {
+            if let Some(stable) = find_stable_on_path(cmd, path_env) {
+                return strip_verbatim(&stable.to_string_lossy());
+            }
+        }
+    }
+    strip_verbatim(&current_exe.to_string_lossy())
+}
+
+/// Absolute path to the executable the OS supervisor should launch.
+///
+/// Prefers a stable un-canonicalized `PATH` shim (e.g. `~/.bun/bin/ay` or
+/// `/usr/local/bin/ay`) when `current_exe()` resolves inside a versioned
+/// rustify cache or package-manager store, so upgrades do not leave the
+/// installed daemon pinned to a stale or pruned version.
 fn exe() -> Result<String> {
     let p = std::env::current_exe().context("cannot resolve current executable")?;
-    // Resolve symlinks (~/.cargo/bin/ayrs is real, but a `bun link`-style
-    // shim would otherwise bake in a path that moves).
-    let p = std::fs::canonicalize(&p).unwrap_or(p);
-    Ok(strip_verbatim(&p.to_string_lossy()))
+    let argv0 = std::env::args().next();
+    let path_env = std::env::var_os("PATH");
+    Ok(resolve_service_exe(
+        &p,
+        argv0.as_deref(),
+        path_env.as_deref(),
+    ))
 }
 
 /// Windows `canonicalize` returns a `\\?\C:\…` verbatim path. CreateProcess
@@ -115,17 +218,103 @@ fn log_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Args the service should run, after the executable path.
-pub fn service_args(webrtc: &Option<String>, sighost: &str) -> Vec<String> {
-    let mut args = vec!["serve".to_string(), "--webrtc".to_string()];
-    if let Some(v) = webrtc {
-        if !v.is_empty() {
-            args.push(v.clone());
+/// The env name `ayrs serve --webrtc` takes its room link from (the TS side
+/// uses the same name, ts/webrtcLink.ts ROOM_LINK_ENV). A command line is
+/// public: `ps` shows it to every local user. A process's environment is not.
+pub const ROOM_LINK_ENV: &str = "AY_WEBRTC_URL";
+
+/// The `--webrtc` value to run with: a bare flag (`Some("")`) takes the link
+/// from the env when one was given; an explicit value or no flag wins.
+pub fn resolve_webrtc(flag: Option<String>, env_room: Option<String>) -> Option<String> {
+    match (flag, env_room) {
+        (Some(v), Some(e)) if v.is_empty() => Some(e),
+        (flag, _) => flag,
+    }
+}
+
+/// Args the service should run, after the executable path. Never the room
+/// link: that goes into the service's env ([`service_env`]).
+pub fn service_args(sighost: &str) -> Vec<String> {
+    vec![
+        "serve".to_string(),
+        "--webrtc".to_string(),
+        "--sighost".to_string(),
+        sighost.to_string(),
+    ]
+}
+
+/// The env the service needs: the room link for an explicit room, nothing
+/// for the persisted one.
+pub fn service_env(webrtc: &Option<String>) -> Vec<(String, String)> {
+    match webrtc {
+        Some(v) if !v.is_empty() => vec![(ROOM_LINK_ENV.to_string(), v.clone())],
+        _ => Vec::new(),
+    }
+}
+
+/// Build the `PATH` written into Unix service units (launchd / systemd).
+///
+/// Preserves the installer's `PATH` (deduplicated) and ensures the resolved
+/// executable's parent directory (e.g. `~/.bun/bin`) is included so a
+/// package-upgrade `launcher.cjs` (`#!/usr/bin/env bun`) can run and
+/// auto-relink cleanly under launchd/systemd's bare default environment.
+#[cfg(unix)]
+fn build_service_path(exe: &str, path_env: Option<&std::ffi::OsStr>) -> Option<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let push_unique = |dirs: &mut Vec<String>, dir: &str| {
+        if !dir.is_empty() && !dirs.iter().any(|d| d == dir) {
+            dirs.push(dir.to_string());
+        }
+    };
+
+    if let Some(raw) = path_env {
+        for p in std::env::split_paths(raw) {
+            push_unique(&mut dirs, &p.to_string_lossy());
         }
     }
-    args.push("--sighost".to_string());
-    args.push(sighost.to_string());
-    args
+    if dirs.is_empty() {
+        for fallback in ["/usr/local/bin", "/usr/bin", "/bin"] {
+            push_unique(&mut dirs, fallback);
+        }
+    }
+    if let Some(parent) = std::path::Path::new(exe).parent() {
+        let parent_str = parent.to_string_lossy();
+        if !parent_str.is_empty() && !dirs.iter().any(|d| d == parent_str.as_ref()) {
+            dirs.insert(0, parent_str.into_owned());
+        }
+    }
+
+    if dirs.is_empty() {
+        None
+    } else {
+        Some(dirs.join(":"))
+    }
+}
+
+/// Full environment written into the installed service unit: [`service_env`]
+/// plus preserved `PATH` on Unix.
+fn service_unit_env(
+    webrtc: &Option<String>,
+    exe: &str,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Vec<(String, String)> {
+    let mut env = service_env(webrtc);
+    #[cfg(unix)]
+    if let Some(path) = build_service_path(exe, path_env) {
+        env.push(("PATH".to_string(), path));
+    }
+    #[cfg(not(unix))]
+    let _ = (exe, path_env);
+    env
+}
+
+/// A one-way fingerprint of the room link, so the receipt can tell two rooms
+/// apart without holding the secret.
+fn room_fingerprint(webrtc: &Option<String>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let v = webrtc.as_deref().filter(|v| !v.is_empty())?;
+    let d = Sha256::digest(v.as_bytes());
+    Some(d.iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
 // --- run receipt ----------------------------------------------------------
@@ -145,6 +334,10 @@ struct RunReceipt {
     pid: u32,
     /// The `service_args` the daemon was launched with, to compare config.
     args: Vec<String>,
+    /// [`room_fingerprint`] of its explicit room link: the link itself is not
+    /// in `args`. Absent in older receipts, which then never match.
+    #[serde(default)]
+    room: Option<String>,
 }
 
 fn receipt_path() -> Result<PathBuf> {
@@ -154,14 +347,16 @@ fn receipt_path() -> Result<PathBuf> {
 /// Record what this process is running so a later `ayrs serve install` can skip
 /// a redundant teardown+reinstall when we're already the current version+config.
 /// Best-effort: a missing/unwritable receipt just means `install` won't no-op.
-pub fn write_run_receipt(args: &[String]) {
+pub fn write_run_receipt(args: &[String], webrtc: &Option<String>) {
     let receipt = RunReceipt {
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
         args: args.to_vec(),
+        room: room_fingerprint(webrtc),
     };
+    // Owner-only: the args hold the --webrtc room link and its secret.
     if let (Ok(path), Ok(body)) = (receipt_path(), serde_json::to_string(&receipt)) {
-        let _ = std::fs::write(path, body);
+        let _ = crate::serve::write_private(&path, &body);
     }
 }
 
@@ -174,17 +369,22 @@ fn read_run_receipt() -> Option<RunReceipt> {
 /// THESE exact service args? Split out from [`already_current`] (which reads the
 /// file) so the version/args/liveness logic is unit-testable without touching
 /// the real receipt path. Mirrors the TS `runningVer === current && sameConfig`.
-fn receipt_is_current(r: &RunReceipt, desired_args: &[String]) -> bool {
+fn receipt_is_current(
+    r: &RunReceipt,
+    desired_args: &[String],
+    desired_room: &Option<String>,
+) -> bool {
     r.version == env!("CARGO_PKG_VERSION")
         && r.args == desired_args
+        && r.room == room_fingerprint(desired_room)
         && crate::pid_store::is_process_alive(r.pid)
 }
 
 /// True when a daemon is already running THIS binary's version with THESE exact
-/// service args — the condition under which `install` is a no-op. Minus the TS
+/// service args and room — the condition under which `install` is a no-op. Minus the TS
 /// boot-autostart re-assert, which native launchd/systemd units already guarantee.
-fn already_current(desired_args: &[String]) -> bool {
-    read_run_receipt().is_some_and(|r| receipt_is_current(&r, desired_args))
+fn already_current(desired_args: &[String], desired_room: &Option<String>) -> bool {
+    read_run_receipt().is_some_and(|r| receipt_is_current(&r, desired_args, desired_room))
 }
 
 #[cfg(target_os = "macos")]
@@ -230,10 +430,28 @@ fn xml_escape(s: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn render_unit(exe: &str, args: &[String], out_log: &str, err_log: &str) -> String {
+fn render_unit(
+    exe: &str,
+    args: &[String],
+    env: &[(String, String)],
+    out_log: &str,
+    err_log: &str,
+) -> String {
     let mut prog = String::new();
     for a in std::iter::once(&exe.to_string()).chain(args.iter()) {
         prog.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
+    }
+    let mut vars = String::new();
+    if !env.is_empty() {
+        vars.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
+        for (k, v) in env {
+            vars.push_str(&format!(
+                "    <key>{}</key><string>{}</string>\n",
+                xml_escape(k),
+                xml_escape(v)
+            ));
+        }
+        vars.push_str("  </dict>\n");
     }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -244,7 +462,7 @@ fn render_unit(exe: &str, args: &[String], out_log: &str, err_log: &str) -> Stri
   <key>ProgramArguments</key>
   <array>
 {prog}  </array>
-  <key>RunAtLoad</key><true/>
+{vars}  <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Background</string>
   <key>SoftResourceLimits</key>
@@ -255,6 +473,7 @@ fn render_unit(exe: &str, args: &[String], out_log: &str, err_log: &str) -> Stri
 </plist>
 "#,
         prog = prog,
+        vars = vars,
         nofile = WANTED_NOFILE,
         out = xml_escape(out_log),
         err = xml_escape(err_log),
@@ -262,10 +481,28 @@ fn render_unit(exe: &str, args: &[String], out_log: &str, err_log: &str) -> Stri
 }
 
 #[cfg(target_os = "linux")]
-fn render_unit(exe: &str, args: &[String], _out: &str, _err: &str) -> String {
+fn render_unit(
+    exe: &str,
+    args: &[String],
+    env: &[(String, String)],
+    _out: &str,
+    _err: &str,
+) -> String {
     let quoted: Vec<String> = args
         .iter()
         .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect();
+    // `Environment="K=V"`: backslash and quote are escaped inside the quotes,
+    // and `%` is doubled so systemd does not read it as a specifier.
+    let vars: String = env
+        .iter()
+        .map(|(k, v)| {
+            let kv = format!("{k}={v}")
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%");
+            format!("Environment=\"{kv}\"\n")
+        })
         .collect();
     format!(
         "[Unit]\n\
@@ -273,6 +510,7 @@ fn render_unit(exe: &str, args: &[String], _out: &str, _err: &str) -> String {
          After=network-online.target\n\n\
          [Service]\n\
          Type=simple\n\
+         {vars}\
          ExecStart='{exe}' {args}\n\
          Restart=always\n\
          RestartSec=5\n\
@@ -299,7 +537,7 @@ fn current_user() -> String {
 
 /// `ay-spawn-hidden.exe` next to this binary, if it shipped with this install.
 #[cfg(windows)]
-fn spawn_hidden() -> Option<PathBuf> {
+pub(crate) fn spawn_hidden() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let p = exe.parent()?.join("ay-spawn-hidden.exe");
     p.is_file().then_some(p)
@@ -328,15 +566,27 @@ fn task_action(script: &std::path::Path) -> (String, String) {
 /// The `.cmd` the task runs: the daemon with its output appended to the same
 /// log files launchd names via StandardOutPath/StandardErrorPath.
 #[cfg(windows)]
-fn render_launcher_cmd(exe: &str, args: &[String], out_log: &str, err_log: &str) -> String {
+fn render_launcher_cmd(
+    exe: &str,
+    args: &[String],
+    env: &[(String, String)],
+    out_log: &str,
+    err_log: &str,
+) -> String {
     // `%` is the one character batch re-interprets inside a quoted token.
     let q = |s: &str| format!("\"{}\"", s.replace('%', "%%"));
     let argv: Vec<String> = args.iter().map(|a| q(a)).collect();
+    let vars: String = env
+        .iter()
+        .map(|(k, v)| format!("set {}\r\n", q(&format!("{k}={v}"))))
+        .collect();
     format!(
         "@echo off\r\n\
          rem Generated by `ayrs serve install` — regenerated on every install.\r\n\
          rem Task Scheduler cannot redirect stdio, so the redirect lives here.\r\n\
+         {vars}\
          {exe} {args} >> {out} 2>> {err}\r\n",
+        vars = vars,
         exe = q(exe),
         args = argv.join(" "),
         out = q(out_log),
@@ -407,11 +657,17 @@ fn render_task_xml(user: &str, command: &str, arguments: &str) -> String {
 }
 
 #[cfg(windows)]
-fn render_unit(exe: &str, args: &[String], out_log: &str, err_log: &str) -> String {
+fn render_unit(
+    exe: &str,
+    args: &[String],
+    env: &[(String, String)],
+    out_log: &str,
+    err_log: &str,
+) -> String {
     // The XML names the shim; the shim's script is written separately by
-    // install() from the same exe/args, so both stay in sync.
+    // install() from the same exe/args/env, so both stay in sync.
     let script = script_path().unwrap_or_else(|_| PathBuf::from(format!("{LABEL}.cmd")));
-    let _ = (exe, args, out_log, err_log);
+    let _ = (exe, args, env, out_log, err_log);
     let (command, arguments) = task_action(&script);
     render_task_xml(&current_user(), &command, &arguments)
 }
@@ -472,7 +728,7 @@ fn write_utf16(path: &std::path::Path, body: &str) -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn render_unit(_e: &str, _a: &[String], _o: &str, _r: &str) -> String {
+fn render_unit(_e: &str, _a: &[String], _v: &[(String, String)], _o: &str, _r: &str) -> String {
     String::new()
 }
 
@@ -511,6 +767,78 @@ fn which(bin: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The oxmgr binary to exec. `bun add -g oxmgr` puts a `#!/usr/bin/env node`
+/// JS launcher on PATH that only spawns the native binary it vendors at
+/// `<pkg>/vendor/oxmgr`; on a bun-only host (no node) that launcher dies with
+/// "env: 'node': No such file or directory". Exec the vendored binary directly
+/// when the PATH entry resolves to such a launcher. Mirrors the TS
+/// `resolveOxmgrBin` (ts/nodeRuntime.ts).
+fn oxmgr_bin() -> Option<String> {
+    let bin = which("oxmgr")?;
+    Some(vendored_oxmgr(std::path::Path::new(&bin)).unwrap_or(bin))
+}
+
+fn vendored_oxmgr(bin: &std::path::Path) -> Option<String> {
+    let real = std::fs::canonicalize(bin).ok()?;
+    let ext = real.extension()?.to_str()?;
+    if !matches!(ext, "js" | "cjs" | "mjs") {
+        return None;
+    }
+    let exe = if cfg!(windows) { "oxmgr.exe" } else { "oxmgr" };
+    let vendored = real.parent()?.parent()?.join("vendor").join(exe);
+    vendored
+        .is_file()
+        .then(|| vendored.to_string_lossy().into_owned())
+}
+
+/// `--env K=V` pairs forwarding ay's own settings (AGENT_YES_* / AY_*) to the
+/// oxmgr-managed process: oxmgr runs it with its long-lived daemon's env, not
+/// the env of the shell that ran install. The CF_TURN_* relay credentials the
+/// share host reads are forwarded too; per-session names and room join secrets
+/// are left out. Keep in sync with the TS `isDaemonEnvName`.
+fn daemon_env_flags(env: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    const EXCLUDE: &[&str] = &[
+        "AGENT_YES_PID",
+        "AGENT_YES_AGENT_ID",
+        "AGENT_YES_CWD",
+        "AGENT_YES_CLI",
+        "AGENT_YES_ATTACH",
+        "AGENT_YES_UPDATED",
+        // The package directory rustify's launcher names to the native `ay`
+        // it starts: it describes one start of one command, not the host.
+        "AGENT_YES_PACKAGE_ROOT",
+        "AGENT_YES_PORTLESS_CHILD",
+        "AGENT_YES_REPORT_PARENT",
+        "AGENT_YES_DAEMON_MANAGER",
+        "AGENT_YES_NO_PM_BOOTSTRAP",
+        "AGENT_YES_FORCE_SEND",
+        "AGENT_YES_SEND_RAW",
+        "AGENT_YES_SEND_NO_WAIT",
+        "AY_TERM_TOKEN",
+        "AY_CH_NAME",
+        "AY_CH_LINK",
+        "AY_ROOM",
+        "AY_JOIN_SECRET",
+    ];
+    let mut pairs: Vec<(String, String)> = env
+        .filter(|(k, v)| {
+            !v.is_empty()
+                && (k == "CF_TURN_KEY_ID"
+                    || k == "CF_TURN_API_TOKEN"
+                    || k.starts_with("AGENT_YES_")
+                    || k.starts_with("AY_"))
+                && k.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                && !EXCLUDE.contains(&k.as_str())
+        })
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .flat_map(|(k, v)| ["--env".to_string(), format!("{k}={v}")])
+        .collect()
 }
 
 /// Is a usable systemd user bus present? Probe with a cheap read-only call — if
@@ -557,36 +885,202 @@ fn oxmgr_command(exe: &str, args: &[String]) -> String {
 /// `.serve-heartbeat` (serve/heartbeat.rs) so a daemon installed by the
 /// TypeScript `ay serve install` — which registers `ay serve healthcheck` and
 /// then delegates to this binary — is seen as alive rather than wedged.
-fn oxmgr_install(oxmgr: &str, exe: &str, args: &[String]) -> Result<()> {
+fn oxmgr_install(oxmgr: &str, exe: &str, args: &[String], env: &[(String, String)]) -> Result<()> {
     let _ = Command::new(oxmgr).args(["delete", OXMGR_NAME]).output(); // idempotent
     let cmd = oxmgr_command(exe, args);
-    run(
-        oxmgr,
-        &[
-            "start",
-            &cmd,
-            "--name",
-            OXMGR_NAME,
-            "--restart",
-            "always",
-            "--max-restarts",
-            "20",
-        ],
-    )?;
+    let mut env_flags = daemon_env_flags(std::env::vars());
+    env_flags.extend(
+        env.iter()
+            .flat_map(|(k, v)| ["--env".to_string(), format!("{k}={v}")]),
+    );
+    let mut argv: Vec<&str> = vec![
+        "start",
+        &cmd,
+        "--name",
+        OXMGR_NAME,
+        "--restart",
+        "always",
+        "--max-restarts",
+        "20",
+    ];
+    argv.extend(env_flags.iter().map(String::as_str));
+    run(oxmgr, &argv)?;
     Ok(())
+}
+
+/// Redact the room secret from a browser share URL (`#room:e1.<secret>` or
+/// `#room:e1.<secret>@host` -> `#room:***` or `#room:***@host`), preserving
+/// the origin, path, room id, and custom signaling host while keeping the
+/// secret out of terminal and log output.
+fn redact_browser_url(url: &str) -> String {
+    let Some((base, frag)) = url.split_once('#') else {
+        return url.to_string();
+    };
+    let Some((room, rest)) = frag.split_once(':') else {
+        return format!("{base}#***");
+    };
+    match rest.rsplit_once('@') {
+        Some((_, host)) => format!("{base}#{room}:***@{host}"),
+        None => format!("{base}#{room}:***"),
+    }
+}
+
+/// The room link a rendered native unit was installed with (`AY_WEBRTC_URL` in a
+/// launchd plist, a systemd `Environment=` line or the Windows `.cmd` shim), or
+/// `None` for the persisted-room install that carries none.
+pub fn parse_unit_room_link(unit: &str) -> Option<String> {
+    let plist_key = format!("<key>{ROOM_LINK_ENV}</key><string>");
+    if let Some(i) = unit.find(&plist_key) {
+        let rest = &unit[i + plist_key.len()..];
+        let end = rest.find("</string>")?;
+        return Some(
+            rest[..end]
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&"),
+        );
+    }
+    let prefix = format!("{ROOM_LINK_ENV}=");
+    for line in unit.lines() {
+        let line = line.trim();
+        if let Some(kv) = line
+            .strip_prefix("Environment=\"")
+            .and_then(|l| l.strip_suffix('"'))
+        {
+            if let Some(v) = kv.strip_prefix(&prefix) {
+                // Undo render_unit's escaping: `\\`, `\"` and `%%`.
+                let mut out = String::new();
+                let mut chars = v.chars().peekable();
+                while let Some(c) = chars.next() {
+                    match (c, chars.peek()) {
+                        ('\\', Some(&n)) if n == '\\' || n == '"' => {
+                            out.push(n);
+                            chars.next();
+                        }
+                        ('%', Some('%')) => {
+                            out.push('%');
+                            chars.next();
+                        }
+                        _ => out.push(c),
+                    }
+                }
+                return Some(out);
+            }
+        }
+        if let Some(v) = line
+            .strip_prefix(&format!("set \"{prefix}"))
+            .and_then(|l| l.strip_suffix('"'))
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// The browser console URL (secret included) of the installed native service, for
+/// `ay serve status --show`. `Ok(None)` when no native unit exists or it runs the
+/// persisted room, so the caller can fall back to the existing behaviour.
+pub fn reveal_installed_console() -> Result<Option<String>> {
+    #[cfg(windows)]
+    let path = script_path()?;
+    #[cfg(not(windows))]
+    let path = unit_path()?;
+    let unit = std::fs::read_to_string(&path).ok();
+    // An oxmgr install keeps no native unit; its room link lives in a private file.
+    let saved = oxmgr_room_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    reveal_console_from(unit.as_deref(), saved.as_deref(), oxmgr_registered)
+}
+
+/// Whether oxmgr still lists the `ayrs serve` registration. False when oxmgr is
+/// missing or the entry was removed outside `ay serve uninstall`.
+fn oxmgr_registered() -> bool {
+    let Some(oxmgr) = oxmgr_bin() else {
+        return false;
+    };
+    Command::new(oxmgr)
+        .arg("list")
+        .output()
+        .map(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| line_names_service(l, OXMGR_NAME))
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `line` of `oxmgr list` names exactly `name`: the token must be
+/// bounded by whitespace, table borders, quotes, commas or colons, so a longer
+/// registration such as `ayrs-serve-backup` does not count.
+fn line_names_service(line: &str, name: &str) -> bool {
+    let is_delim = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '|' | '"' | '\'' | ',' | ':' | '│' | '┃' | '{' | '}' | '[' | ']'
+            )
+    };
+    line.match_indices(name).any(|(i, m)| {
+        line[..i].chars().next_back().is_none_or(is_delim)
+            && line[i + m.len()..].chars().next().is_none_or(is_delim)
+    })
+}
+
+/// The reveal rule, over the already-read sources: the native unit's room link
+/// wins, then the one an oxmgr install saved, but only while `oxmgr_registered`
+/// says the oxmgr service is still there (the file outlives a registration removed
+/// outside `ay serve uninstall`).
+fn reveal_console_from(
+    unit: Option<&str>,
+    saved_room: Option<&str>,
+    oxmgr_registered: impl FnOnce() -> bool,
+) -> Result<Option<String>> {
+    let room = unit.and_then(parse_unit_room_link).or_else(|| {
+        saved_room
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .filter(|_| oxmgr_registered())
+    });
+    let Some(room) = room else {
+        return Ok(None);
+    };
+    let (_webrtc_url, browser_url) =
+        super::share::resolve_share_urls(Some(&room), super::share::DEFAULT_SIGHOST)?;
+    Ok(Some(browser_url))
+}
+
+/// Where an oxmgr install saves its explicit room link (owner-only), because an
+/// oxmgr registration carries it only as a process env var that nothing can
+/// read back. Removed with the service and by any native (re)install.
+fn oxmgr_room_path() -> Result<PathBuf> {
+    Ok(log_dir()?.join(".serve-room-link"))
+}
+
+fn format_install_console_line(browser_url: &str, show_secrets: bool) -> String {
+    if show_secrets {
+        format!("console: {browser_url}")
+    } else {
+        format!(
+            "console: {} (secret hidden; run `ay serve status --show` to reveal)",
+            redact_browser_url(browser_url)
+        )
+    }
 }
 
 pub fn install(webrtc: &Option<String>, sighost: &str) -> Result<()> {
     let path = unit_path()?;
     let exe = exe()?;
-    let args = service_args(webrtc, sighost);
+    let args = service_args(sighost);
+    let env = service_unit_env(webrtc, &exe, std::env::var_os("PATH").as_deref());
 
     // Idempotent re-run: if the daemon is already up on THIS binary's version
     // with THESE exact args, skip the teardown+reinstall entirely — restarting
     // it would drop every connected browser to re-assert what's already true.
     // (Mirrors `ay serve install`'s up-to-date no-op.) An upgraded binary or a
     // config change fails this check and falls through to the roll-forward below.
-    if already_current(&args) {
+    if already_current(&args, webrtc) {
         println!(
             "{LABEL} already running v{} (up to date)",
             env!("CARGO_PKG_VERSION")
@@ -594,7 +1088,7 @@ pub fn install(webrtc: &Option<String>, sighost: &str) -> Result<()> {
         return Ok(());
     }
 
-    let (webrtc_url, browser_url) = super::share::resolve_share_urls(webrtc.as_deref(), sighost)?;
+    let (_webrtc_url, browser_url) = super::share::resolve_share_urls(webrtc.as_deref(), sighost)?;
     let dir = log_dir()?;
     let out_log = dir.join("ayrs-serve.log");
     let err_log = dir.join("ayrs-serve.err.log");
@@ -602,6 +1096,7 @@ pub fn install(webrtc: &Option<String>, sighost: &str) -> Result<()> {
     let body = render_unit(
         &exe,
         &args,
+        &env,
         &out_log.to_string_lossy(),
         &err_log.to_string_lossy(),
     );
@@ -628,6 +1123,7 @@ pub fn install(webrtc: &Option<String>, sighost: &str) -> Result<()> {
                 render_launcher_cmd(
                     &exe,
                     &args,
+                    &env,
                     &out_log.to_string_lossy(),
                     &err_log.to_string_lossy(),
                 ),
@@ -635,8 +1131,9 @@ pub fn install(webrtc: &Option<String>, sighost: &str) -> Result<()> {
             println!("wrote {}", script.display());
             write_utf16(&path, &body)?;
         }
+        // Owner-only: the args hold the --webrtc room link and its secret.
         #[cfg(not(windows))]
-        std::fs::write(&path, &body)?;
+        crate::serve::write_private(&path, &body)?;
         println!("wrote {}", path.display());
         Ok(())
     };
@@ -644,7 +1141,7 @@ pub fn install(webrtc: &Option<String>, sighost: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         write_native_unit()?;
-        let uid = unsafe { libc::getuid() };
+        let uid = crate::serve::current_uid();
         run(
             "launchctl",
             &["bootstrap", &format!("gui/{uid}"), &path.to_string_lossy()],
@@ -662,12 +1159,20 @@ pub fn install(webrtc: &Option<String>, sighost: &str) -> Result<()> {
             run("systemctl", &["--user", "daemon-reload"])?;
             run("systemctl", &["--user", "enable", "--now", LABEL])?;
             println!("installed {LABEL} ({exe} {})", args.join(" "));
-        } else if let Some(oxmgr) = which("oxmgr") {
+        } else if let Some(oxmgr) = oxmgr_bin() {
             // No systemd --user bus (typically a container). Supervise via oxmgr
             // instead of writing an inert unit that never loads. Also clear any
             // stray unit a prior systemd attempt may have left behind.
             let _ = std::fs::remove_file(&path);
-            oxmgr_install(&oxmgr, &exe, &args)?;
+            oxmgr_install(&oxmgr, &exe, &args, &env)?;
+            if let Ok(room_file) = oxmgr_room_path() {
+                match env.iter().find(|(k, _)| k == ROOM_LINK_ENV) {
+                    Some((_, room)) => crate::serve::write_private(&room_file, room)?,
+                    None => {
+                        let _ = std::fs::remove_file(&room_file);
+                    }
+                }
+            }
             println!("no systemd --user bus — registered with oxmgr as '{OXMGR_NAME}'");
             println!("installed {OXMGR_NAME} ({exe} {})", args.join(" "));
         } else {
@@ -713,16 +1218,23 @@ pub fn install(webrtc: &Option<String>, sighost: &str) -> Result<()> {
         }
     }
 
-    println!("webrtc: {webrtc_url}");
-    println!("console: {browser_url}");
+    let show_secrets = std::env::var("AY_SHOW_SECRETS").ok().as_deref() == Some("1")
+        && super::stdout_is_terminal();
+    println!(
+        "{}",
+        format_install_console_line(&browser_url, show_secrets)
+    );
     println!("logs: {}", out_log.display());
     Ok(())
 }
 
 fn uninstall_quiet() -> Result<()> {
+    if let Ok(room_file) = oxmgr_room_path() {
+        let _ = std::fs::remove_file(room_file);
+    }
     #[cfg(target_os = "macos")]
     {
-        let uid = unsafe { libc::getuid() };
+        let uid = crate::serve::current_uid();
         let _ = Command::new("launchctl")
             .args(["bootout", &format!("gui/{uid}/{LABEL}")])
             .output();
@@ -734,7 +1246,7 @@ fn uninstall_quiet() -> Result<()> {
             .output();
         // Also drop the oxmgr fallback registration, if any (harmless no-op when
         // absent). Covers the container path where install() used oxmgr.
-        if let Some(oxmgr) = which("oxmgr") {
+        if let Some(oxmgr) = oxmgr_bin() {
             let _ = Command::new(oxmgr).args(["delete", OXMGR_NAME]).output();
         }
     }
@@ -845,7 +1357,7 @@ pub fn restart() -> Result<()> {
     {
         let path = unit_path()?;
         ensure_installed(&path)?;
-        let uid = unsafe { libc::getuid() };
+        let uid = crate::serve::current_uid();
         let (prog, args) = restart_argv(uid);
         // A plist can exist without ever having been bootstrapped (hand-copied,
         // or a `bootout` that left the file); kickstart then fails with "Could
@@ -862,7 +1374,7 @@ pub fn restart() -> Result<()> {
             let (prog, args) = restart_argv();
             exec_restart(&prog, &args)?;
             println!("restarted {LABEL}");
-        } else if let Some(oxmgr) = which("oxmgr") {
+        } else if let Some(oxmgr) = oxmgr_bin() {
             // Same fallback `install` uses on a host with no systemd --user bus
             // (typically a container). oxmgr's `restart` takes an already
             // registered name, so a failure here means it never was registered.
@@ -921,7 +1433,7 @@ pub fn status() -> Result<()> {
     );
     #[cfg(target_os = "macos")]
     {
-        let uid = unsafe { libc::getuid() };
+        let uid = crate::serve::current_uid();
         match run("launchctl", &["print", &format!("gui/{uid}/{LABEL}")]) {
             Ok(s) => {
                 for line in s.lines() {
@@ -946,7 +1458,7 @@ pub fn status() -> Result<()> {
             if let Ok(o) = s {
                 print!("{}", String::from_utf8_lossy(&o.stdout));
             }
-        } else if let Some(oxmgr) = which("oxmgr") {
+        } else if let Some(oxmgr) = oxmgr_bin() {
             // Report the oxmgr fallback registration (the container path).
             println!("supervisor: oxmgr (no systemd --user bus)");
             let s = Command::new(oxmgr).args(["list"]).output();
@@ -980,12 +1492,31 @@ pub fn status() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oxmgr_name_match_is_exact() {
+        assert!(!line_names_service("ayrs-serve-backup", "ayrs-serve"));
+        assert!(!line_names_service(
+            "| 3 | old-ayrs-serve | online |",
+            "ayrs-serve"
+        ));
+        assert!(line_names_service(
+            "| 2 | ayrs-serve | online | 1111 |",
+            "ayrs-serve"
+        ));
+        assert!(line_names_service("ayrs-serve", "ayrs-serve"));
+        assert!(line_names_service(
+            r#"  "name": "ayrs-serve","#,
+            "ayrs-serve"
+        ));
+        assert!(line_names_service("name: ayrs-serve", "ayrs-serve"));
+    }
+
     use super::*;
 
     #[test]
     fn service_args_defaults_to_persisted_room() {
         assert_eq!(
-            service_args(&Some(String::new()), "s.agent-yes.com"),
+            service_args("s.agent-yes.com"),
             vec!["serve", "--webrtc", "--sighost", "s.agent-yes.com"]
         );
     }
@@ -994,7 +1525,8 @@ mod tests {
         RunReceipt {
             version: version.to_string(),
             pid,
-            args: service_args(&Some(String::new()), "s.agent-yes.com"),
+            args: service_args("s.agent-yes.com"),
+            room: None,
         }
     }
 
@@ -1002,8 +1534,8 @@ mod tests {
     fn receipt_current_when_version_args_and_pid_all_match() {
         // Our own pid is reliably alive; version + args match → up to date.
         let r = receipt(env!("CARGO_PKG_VERSION"), std::process::id());
-        let args = service_args(&Some(String::new()), "s.agent-yes.com");
-        assert!(receipt_is_current(&r, &args));
+        let args = service_args("s.agent-yes.com");
+        assert!(receipt_is_current(&r, &args, &None));
     }
 
     #[test]
@@ -1011,16 +1543,16 @@ mod tests {
         // An upgraded binary: the running daemon still reports the old version,
         // so install must NOT no-op (it should roll the daemon forward).
         let r = receipt("0.0.0-old", std::process::id());
-        let args = service_args(&Some(String::new()), "s.agent-yes.com");
-        assert!(!receipt_is_current(&r, &args));
+        let args = service_args("s.agent-yes.com");
+        assert!(!receipt_is_current(&r, &args, &None));
     }
 
     #[test]
     fn receipt_stale_when_config_differs() {
         // Same version, but a different sighost → a config change must reinstall.
         let r = receipt(env!("CARGO_PKG_VERSION"), std::process::id());
-        let other = service_args(&Some(String::new()), "other.example.com");
-        assert!(!receipt_is_current(&r, &other));
+        let other = service_args("other.example.com");
+        assert!(!receipt_is_current(&r, &other, &None));
     }
 
     #[test]
@@ -1029,8 +1561,8 @@ mod tests {
         // service isn't actually running, so install must (re)start it.
         let dead = 4_194_303; // implausibly high pid, not us
         let r = receipt(env!("CARGO_PKG_VERSION"), dead);
-        let args = service_args(&Some(String::new()), "s.agent-yes.com");
-        assert!(!receipt_is_current(&r, &args));
+        let args = service_args("s.agent-yes.com");
+        assert!(!receipt_is_current(&r, &args, &None));
     }
 
     #[test]
@@ -1046,14 +1578,56 @@ mod tests {
     #[test]
     fn oxmgr_command_joins_exe_and_args() {
         // oxmgr's `start <COMMAND>` positional takes one string it splits itself.
-        let cmd = oxmgr_command(
-            "/root/.cargo/bin/ayrs",
-            &service_args(&Some(String::new()), "s.agent-yes.com"),
-        );
+        let cmd = oxmgr_command("/root/.cargo/bin/ayrs", &service_args("s.agent-yes.com"));
         assert_eq!(
             cmd,
             "/root/.cargo/bin/ayrs serve --webrtc --sighost s.agent-yes.com"
         );
+    }
+
+    #[test]
+    fn daemon_env_flags_forward_host_settings_only() {
+        let env = [
+            ("AGENT_YES_ICE_PUBLIC_IPS", "203.0.113.7"),
+            ("AY_NAME", "alpha"),
+            ("AGENT_YES_PID", "1111"),
+            ("AGENT_YES_PACKAGE_ROOT", "/x/node_modules/agent-yes"),
+            ("AY_JOIN_SECRET", "s"),
+            ("AGENT_YES_EMPTY", ""),
+            ("HOME", "/home/alice"),
+            ("CF_TURN_KEY_ID", "k"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(
+            daemon_env_flags(env),
+            [
+                "--env",
+                "AGENT_YES_ICE_PUBLIC_IPS=203.0.113.7",
+                "--env",
+                "AY_NAME=alpha",
+                "--env",
+                "CF_TURN_KEY_ID=k"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vendored_oxmgr_is_found_behind_the_js_launcher() {
+        let dir = std::env::temp_dir().join(format!("ay-oxmgr-{}", std::process::id()));
+        let pkg = dir.join("node_modules/oxmgr");
+        std::fs::create_dir_all(pkg.join("bin")).unwrap();
+        std::fs::create_dir_all(pkg.join("vendor")).unwrap();
+        std::fs::write(pkg.join("bin/oxmgr.js"), "").unwrap();
+        let link = dir.join("oxmgr");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(pkg.join("bin/oxmgr.js"), &link).unwrap();
+        assert_eq!(vendored_oxmgr(&link), None); // vendor binary not there yet
+        std::fs::write(pkg.join("vendor/oxmgr"), "").unwrap();
+        let got = vendored_oxmgr(&link).unwrap();
+        assert!(got.ends_with("node_modules/oxmgr/vendor/oxmgr"), "{got}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1093,7 +1667,8 @@ mod tests {
     fn launchd_unit_requests_the_open_files_limit() {
         let plist = render_unit(
             "/x/bin/ayrs",
-            &service_args(&Some(String::new()), "s.agent-yes.com"),
+            &service_args("s.agent-yes.com"),
+            &[],
             "/x/out.log",
             "/x/err.log",
         );
@@ -1108,20 +1683,96 @@ mod tests {
     fn systemd_unit_requests_the_open_files_limit() {
         let unit = render_unit(
             "/x/bin/ayrs",
-            &service_args(&Some(String::new()), "s.agent-yes.com"),
+            &service_args("s.agent-yes.com"),
+            &[],
             "/x/out.log",
             "/x/err.log",
         );
         assert!(unit.contains(&format!("\nLimitNOFILE={WANTED_NOFILE}\n")));
     }
 
+    const ROOM: &str = "webrtc://r1:e1.abab@s.agent-yes.com";
+
     #[test]
-    fn service_args_pins_explicit_room() {
-        let a = service_args(
-            &Some("webrtc://r1:e1.ab@s.agent-yes.com".into()),
-            "s.agent-yes.com",
+    fn an_explicit_room_goes_into_the_service_env_never_its_args() {
+        let a = service_args("s.agent-yes.com");
+        assert_eq!(a, ["serve", "--webrtc", "--sighost", "s.agent-yes.com"]);
+        assert_eq!(
+            service_env(&Some(ROOM.into())),
+            [(ROOM_LINK_ENV.to_string(), ROOM.to_string())]
         );
-        assert_eq!(a[2], "webrtc://r1:e1.ab@s.agent-yes.com");
+        assert!(service_env(&Some(String::new())).is_empty());
+        assert!(service_env(&None).is_empty());
+    }
+
+    #[test]
+    fn a_bare_webrtc_flag_takes_the_link_from_the_env() {
+        let env = Some(ROOM.to_string());
+        assert_eq!(resolve_webrtc(Some(String::new()), env.clone()), env);
+        // An explicit value wins, and without --webrtc there is no room.
+        assert_eq!(
+            resolve_webrtc(Some("webrtc://r2:e1.cd@h".into()), env.clone()).as_deref(),
+            Some("webrtc://r2:e1.cd@h")
+        );
+        assert_eq!(resolve_webrtc(None, env), None);
+        assert_eq!(
+            resolve_webrtc(Some(String::new()), None).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn receipt_tells_rooms_apart_without_holding_the_link() {
+        let args = service_args("s.agent-yes.com");
+        let mut r = receipt(env!("CARGO_PKG_VERSION"), std::process::id());
+        r.room = room_fingerprint(&Some(ROOM.into()));
+        assert!(receipt_is_current(&r, &args, &Some(ROOM.into())));
+        assert!(!receipt_is_current(
+            &r,
+            &args,
+            &Some("webrtc://r2:e1.cd@h".into())
+        ));
+        assert!(!receipt_is_current(&r, &args, &None));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("e1.abab"), "{json}");
+        // A receipt from before this field never matches an explicit room.
+        let old: RunReceipt = serde_json::from_str(r#"{"version":"0","pid":1,"args":[]}"#).unwrap();
+        assert_eq!(old.room, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plist_sets_the_room_link_in_its_environment() {
+        let env = service_env(&Some(ROOM.into()));
+        let u = render_unit("/bin/ayrs", &service_args("h"), &env, "/o", "/e");
+        let (args, rest) = u.split_once("</array>").unwrap();
+        assert!(!args.contains("e1.abab"), "{args}");
+        assert!(rest.contains(&format!(
+            "<key>EnvironmentVariables</key>\n  <dict>\n    <key>{ROOM_LINK_ENV}</key><string>{ROOM}</string>"
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_unit_sets_the_room_link_in_its_environment() {
+        let env = vec![(ROOM_LINK_ENV.to_string(), "a%b\"c".to_string())];
+        let u = render_unit("/bin/ayrs", &service_args("h"), &env, "/o", "/e");
+        assert!(
+            u.contains("\nEnvironment=\"AY_WEBRTC_URL=a%%b\\\"c\"\nExecStart="),
+            "{u}"
+        );
+        let exec = u.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
+        assert!(!exec.contains("a%"), "{exec}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launcher_cmd_sets_the_room_link_before_the_daemon_line() {
+        let env = service_env(&Some(ROOM.into()));
+        let s = render_launcher_cmd("C:\\a\\ayrs.exe", &service_args("h"), &env, "o", "e");
+        let set = format!("set \"{ROOM_LINK_ENV}={ROOM}\"\r\n");
+        let at = s.find(&set).expect("set line");
+        assert!(at < s.find("\"C:\\a\\ayrs.exe\"").unwrap());
     }
 
     #[test]
@@ -1156,7 +1807,8 @@ mod tests {
     fn launcher_cmd_quotes_paths_and_redirects_both_streams() {
         let s = render_launcher_cmd(
             "C:\\Program Files\\ayrs.exe",
-            &service_args(&Some(String::new()), "s.agent-yes.com"),
+            &service_args("s.agent-yes.com"),
+            &[],
             "C:\\logs\\o.log",
             "C:\\logs\\e.log",
         );
@@ -1171,6 +1823,7 @@ mod tests {
         let s = render_launcher_cmd(
             "C:\\a\\ayrs.exe",
             &["serve".into(), "%PATH%".into()],
+            &[],
             "o",
             "e",
         );
@@ -1219,15 +1872,233 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn plist_escapes_and_lists_every_arg() {
-        let u = render_unit(
-            "/bin/ayrs",
-            &service_args(&Some(String::new()), "a&b"),
-            "/o",
-            "/e",
-        );
+        let u = render_unit("/bin/ayrs", &service_args("a&b"), &[], "/o", "/e");
         assert!(u.contains("<string>/bin/ayrs</string>"));
         assert!(u.contains("<string>--webrtc</string>"));
         assert!(u.contains("<string>a&amp;b</string>"));
         assert!(u.contains(&format!("<string>{LABEL}</string>")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_service_exe_prefers_un_canonicalized_stable_path_shim() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let cache_dir = dir.path().join("cache/bin/1.2.3/commands-abc123");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let cached_exe = cache_dir.join("ay");
+        std::fs::write(&cached_exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&cached_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stable_shim = bin_dir.join("ay");
+        std::os::unix::fs::symlink(&cached_exe, &stable_shim).unwrap();
+
+        let path_env = std::env::join_paths([&cache_dir, &bin_dir]).unwrap();
+        let resolved = resolve_service_exe(&cached_exe, Some("ay"), Some(&path_env));
+        assert_eq!(resolved, stable_shim.to_string_lossy());
+        assert!(!resolved.contains("cache/bin/"), "{resolved}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_service_exe_falls_back_to_current_exe_when_no_stable_shim_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let empty_bin = dir.path().join("empty-bin");
+        let cache_dir = dir.path().join("cache/bin/1.2.3/commands-abc123");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let cached_exe = cache_dir.join("ay");
+        std::fs::write(&cached_exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&cached_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = std::env::join_paths([&empty_bin]).unwrap();
+        assert_eq!(
+            resolve_service_exe(&cached_exe, Some("ay"), Some(&path_env)),
+            cached_exe.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_service_exe(&cached_exe, Some("ay"), None),
+            cached_exe.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn logical_command_name_distinguishes_ayrs_from_ay() {
+        let p = std::path::Path::new("/x/bin/agent-yes-native");
+        assert_eq!(logical_command_name(Some("ayrs"), p), "ayrs");
+        assert_eq!(logical_command_name(Some("/usr/local/bin/ayrs"), p), "ayrs");
+        assert_eq!(logical_command_name(Some("ay"), p), "ay");
+        assert_eq!(logical_command_name(Some("agent-yes"), p), "ay");
+        assert_eq!(logical_command_name(None, p), "ay");
+        assert_eq!(
+            logical_command_name(None, std::path::Path::new("/x/bin/ayrs")),
+            "ayrs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_service_path_preserves_and_deduplicates_with_shim_parent() {
+        let path_env = std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/usr/local/bin:/bin");
+        assert_eq!(
+            build_service_path("/home/user/.bun/bin/ay", Some(path_env)).as_deref(),
+            Some("/home/user/.bun/bin:/usr/local/bin:/usr/bin:/bin")
+        );
+        // When shim parent is already present, preserve order without duplicating.
+        let path_with_bun =
+            std::ffi::OsStr::new("/usr/local/bin:/home/user/.bun/bin:/usr/bin:/home/user/.bun/bin");
+        assert_eq!(
+            build_service_path("/home/user/.bun/bin/ay", Some(path_with_bun)).as_deref(),
+            Some("/usr/local/bin:/home/user/.bun/bin:/usr/bin")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plist_preserves_path_including_shim_parent_dir() {
+        let env = service_unit_env(
+            &None,
+            "/Users/dev/.bun/bin/ay",
+            Some(std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/bin")),
+        );
+        let u = render_unit(
+            "/Users/dev/.bun/bin/ay",
+            &service_args("h"),
+            &env,
+            "/o",
+            "/e",
+        );
+        assert!(
+            u.contains(
+                "<key>PATH</key><string>/Users/dev/.bun/bin:/usr/local/bin:/usr/bin:/bin</string>"
+            ),
+            "{u}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_unit_preserves_path_including_shim_parent_dir() {
+        let env = service_unit_env(
+            &None,
+            "/home/dev/.bun/bin/ay",
+            Some(std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/bin")),
+        );
+        let u = render_unit(
+            "/home/dev/.bun/bin/ay",
+            &service_args("h"),
+            &env,
+            "/o",
+            "/e",
+        );
+        assert!(
+            u.contains("Environment=\"PATH=/home/dev/.bun/bin:/usr/local/bin:/usr/bin:/bin\"\n"),
+            "{u}"
+        );
+    }
+
+    #[test]
+    fn install_console_line_redacts_room_secret_by_default() {
+        let secret = format!("e1.{}", "ab".repeat(32));
+        let official = format!("https://agent-yes.com/w/#r123456:{secret}");
+        let custom = format!("http://localhost:7778/w/#r123456:{secret}@sig.example.test");
+        let query_frag = format!("https://agent-yes.com/room/#room=r123456&s={secret}");
+
+        let redacted_official = redact_browser_url(&official);
+        assert_eq!(redacted_official, "https://agent-yes.com/w/#r123456:***");
+        assert!(!redacted_official.contains(&secret));
+
+        let redacted_custom = redact_browser_url(&custom);
+        assert_eq!(
+            redacted_custom,
+            "http://localhost:7778/w/#r123456:***@sig.example.test"
+        );
+        assert!(!redacted_custom.contains(&secret));
+
+        let redacted_query = redact_browser_url(&query_frag);
+        assert_eq!(redacted_query, "https://agent-yes.com/room/#***");
+        assert!(!redacted_query.contains(&secret));
+
+        let line = format_install_console_line(&official, false);
+        assert!(line.contains("console: https://agent-yes.com/w/#r123456:***"));
+        assert!(line.contains("ay serve status --show"));
+        assert!(!line.contains(&secret));
+
+        assert_eq!(
+            format_install_console_line(&official, true),
+            format!("console: {official}")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_an_explicit_room_back_from_a_rendered_native_unit() {
+        let room = "webrtc://r1:e1.ab%cd\"x@s.agent-yes.com";
+        let env = vec![(ROOM_LINK_ENV.to_string(), room.to_string())];
+        let unit = render_unit(
+            "/x/bin/ayrs",
+            &service_args("s.agent-yes.com"),
+            &env,
+            "/x/out.log",
+            "/x/err.log",
+        );
+        assert_eq!(parse_unit_room_link(&unit).as_deref(), Some(room));
+        // The persisted-room install carries no link: nothing to reveal.
+        let bare = render_unit(
+            "/x/bin/ayrs",
+            &service_args("s.agent-yes.com"),
+            &[],
+            "/x/out.log",
+            "/x/err.log",
+        );
+        assert_eq!(parse_unit_room_link(&bare), None);
+    }
+
+    #[test]
+    fn reads_a_room_back_from_plist_and_windows_shims() {
+        let plist = format!(
+            "<key>EnvironmentVariables</key>\n  <dict>\n    <key>{ROOM_LINK_ENV}</key><string>a&amp;b</string>\n  </dict>"
+        );
+        assert_eq!(parse_unit_room_link(&plist).as_deref(), Some("a&b"));
+        let cmd = format!("@echo off\r\nset \"{ROOM_LINK_ENV}={ROOM}\"\r\n");
+        assert_eq!(parse_unit_room_link(&cmd).as_deref(), Some(ROOM));
+    }
+    #[test]
+    fn oxmgr_install_room_link_is_revealed_when_no_native_unit_exists() {
+        let secret = "ab".repeat(32);
+        let room = format!("webrtc://r1:e1.{secret}@s.agent-yes.com");
+        // No native unit, but the saved oxmgr room link is revealed.
+        let got = reveal_console_from(None, Some(&format!("{room}\n")), || true).unwrap();
+        assert_eq!(
+            got.as_deref(),
+            Some(format!("https://agent-yes.com/w/#r1:e1.{secret}").as_str())
+        );
+        // Nothing saved and no unit: nothing to reveal.
+        assert_eq!(reveal_console_from(None, None, || true).unwrap(), None);
+        assert_eq!(
+            reveal_console_from(None, Some("  \n"), || true).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn stale_oxmgr_room_file_without_a_registration_is_not_revealed() {
+        let secret = "ab".repeat(32);
+        let room = format!("webrtc://r1:e1.{secret}@s.agent-yes.com");
+        // The service was removed from oxmgr outside `ay serve uninstall`, so the
+        // leftover room file must not be trusted.
+        let got = reveal_console_from(None, Some(&room), || false).unwrap();
+        assert_eq!(got, None);
+        // A native unit's own room link never consults oxmgr.
+        let unit = format!("@echo off\r\nset \"{ROOM_LINK_ENV}={room}\"\r\n");
+        let got = reveal_console_from(Some(&unit), None, || panic!("oxmgr not consulted")).unwrap();
+        assert!(got.is_some());
     }
 }

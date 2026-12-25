@@ -100,6 +100,12 @@ export function socketError(state: SignalState, detail: string): ConnectError {
 }
 
 /**
+ * How the signaling server words refusing a hello older than the room's
+ * minimum agent-yes version (lab/ui/cf/roomRouting.ts outdatedReason).
+ */
+export const OUTDATED_REASON = /agent-yes \S+\+ required/;
+
+/**
  * The operator-facing explanation. `sandboxHint` is the HTTPS-probe-derived
  * note from signalingHint.ts and is consulted ONLY for a socket that never
  * opened: every later phase proves the WebSocket upgrade worked, so blaming a
@@ -118,16 +124,23 @@ export function describeConnectFailure(
       return Promise.resolve(
         `no host in the room at ${host}: ${cause}\n` +
           `  The signaling server is reachable and accepted the join — the daemon on the\n` +
-          `  other machine is not attached to this room. There, run \`ay share status\`:\n` +
-          `  if it prints a different link, the room rotated (or the daemon was\n` +
+          `  other machine is not attached to this room. There, run \`ay share ls\`:\n` +
+          `  if it shows a different room or link, the room rotated (or the daemon was\n` +
           `  reinstalled) and this saved remote is stale — re-add it with the new link.`,
       );
     case "rejected":
+      if (OUTDATED_REASON.test(cause))
+        return Promise.resolve(
+          `join refused by the signaling host ${host}: ${cause}\n` +
+            `  This agent-yes is older than the room admits. Update it: bun add -g\n` +
+            `  agent-yes@latest (or npm install -g agent-yes@latest). With automatic\n` +
+            `  updates on, it also updates itself the next time it starts.`,
+        );
       return Promise.resolve(
         `join rejected by the signaling host ${host}: ${cause}\n` +
           `  The room id or secret in this saved remote no longer matches what the host\n` +
           `  serves (it rotated, or the link was copied from a different machine).\n` +
-          `  On the host run \`ay share status\` and re-add the remote with that link.`,
+          `  On the host run \`ay share ls\` and re-add the remote with that link.`,
       );
     case "ice-timeout":
       return Promise.resolve(
@@ -151,6 +164,15 @@ export function describeConnectFailure(
 export interface RoomMember {
   peer: string;
   name: string;
+  /** The agent-yes version it reported to the room, when the server passed one on. */
+  ver?: string;
+}
+
+/** A roster entry or host-join from the signaling server, as a member. */
+export function rosterMember(h: any): RoomMember {
+  const m: RoomMember = { peer: String(h.peer), name: String(h.name ?? "") };
+  if (typeof h.ver === "string" && h.ver) m.ver = h.ver;
+  return m;
 }
 
 /**
@@ -196,4 +218,63 @@ export function mergeMemberLs(parts: { member: RoomMember; rows: unknown }[]): a
       for (const r of rows)
         if (r && typeof r === "object") out.push({ ...r, member: member.name || member.peer });
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// `ay ls --hosts`: how long to wait for a room's members
+// ---------------------------------------------------------------------------
+
+/** Why a room probe stopped waiting (see waitForMembers). */
+export type WaitOutcome = "settled" | "deadline" | "grace";
+
+/**
+ * Wait for a room's members the way `ay ls --hosts` does: until every member
+ * has connected or failed (`settled`), but at most `timeoutMs` for the FIRST
+ * one to answer (`first`), and then only `graceMs` more for the rest. The
+ * signaling roster can list a sleeping macOS host as present (the OS keeps its
+ * TCP connection alive through sleep); its ICE would take the full connect
+ * timeout to fail, so without the grace one sleeper held every listing.
+ * `after(ms, v)` is a timer that resolves to `v` (injected for tests).
+ */
+export async function waitForMembers(o: {
+  settled: Promise<unknown>;
+  first: Promise<unknown>;
+  timeoutMs: number;
+  graceMs: number;
+  after: <T>(ms: number, v: T) => Promise<T>;
+}): Promise<WaitOutcome> {
+  const settled = o.settled.then(
+    () => "settled" as const,
+    () => "settled" as const,
+  );
+  const deadline = o.after(o.timeoutMs, "deadline" as const);
+  const first = o.first.then(() => "first" as const);
+  const why = await Promise.race([settled, first, deadline]);
+  if (why !== "first") return why;
+  return Promise.race([settled, o.after(o.graceMs, "grace" as const), deadline]);
+}
+
+/** A member that had not answered when the grace after the first answer ran out. */
+export const NO_ANSWER = "no answer (offline or asleep)";
+
+/**
+ * Why a room member is not connected, for its `ay ls --hosts` row: null for
+ * this machine's own member (never dialed), NO_ANSWER for one still silent
+ * when the grace ran out, else its own failure, the room's, or the deadline.
+ */
+export function memberFailure(o: {
+  dialed: boolean;
+  /** No connection attempt has finished (none started, or still pending). */
+  pending: boolean;
+  outcome: WaitOutcome;
+  connError: Error | null;
+  roomError: Error | null;
+  /** How long the probe actually waited. */
+  waitedMs: number;
+}): string | null {
+  if (!o.dialed) return null;
+  if (o.pending && o.outcome === "grace") return NO_ANSWER;
+  const e = o.connError ?? o.roomError;
+  if (e) return e.message.split("\n")[0]!;
+  return `no answer within ${Math.round(o.waitedMs / 1000)}s`;
 }

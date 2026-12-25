@@ -6,12 +6,18 @@ import {
   reduceSignal,
   socketError,
   timeoutError,
+  memberFailure,
   memberOf,
   mergeMemberLs,
+  NO_ANSWER,
+  OUTDATED_REASON,
   otherMembers,
+  rosterMember,
   splitMemberKeyword,
+  waitForMembers,
   type SignalState,
 } from "./webrtcSignal.ts";
+import { outdatedReason } from "../lab/ui/cf/roomRouting.ts";
 
 const fresh = (): SignalState => ({ opened: false, offered: false, confirmed: false });
 const opened = (): SignalState => ({ opened: true, offered: false, confirmed: false });
@@ -112,7 +118,7 @@ describe("describeConnectFailure", () => {
 
   it("tells the operator what to do on the host for each phase", async () => {
     expect(await describeConnectFailure(new ConnectError("no-host", "c"), host, sandbox)).toContain(
-      "ay share status",
+      "ay share ls",
     );
     expect(
       await describeConnectFailure(new ConnectError("rejected", "c"), host, sandbox),
@@ -156,5 +162,166 @@ describe("rooms with several hosts", () => {
       { pid: 1111, member: "alpha" },
       { pid: 2222, member: "beta" },
     ]);
+  });
+});
+
+// `ay ls --hosts`: one sleeping member must not hold the whole listing.
+describe("waitForMembers", () => {
+  // Timers that fire only when the test says so, so no case depends on real time.
+  const clock = () => {
+    const pending: { ms: number; fire: () => void }[] = [];
+    const after = <T>(ms: number, v: T) =>
+      new Promise<T>((res) => pending.push({ ms, fire: () => res(v) }));
+    const fire = async (ms: number) => {
+      for (const t of pending.filter((p) => p.ms === ms)) t.fire();
+      await new Promise((r) => setTimeout(r, 0));
+    };
+    return { after, fire, pending };
+  };
+  const never = new Promise<never>(() => {});
+
+  it("returns as soon as every member has settled", async () => {
+    const c = clock();
+    const out = waitForMembers({
+      settled: Promise.resolve([]),
+      first: never,
+      timeoutMs: 30_000,
+      graceMs: 3000,
+      after: c.after,
+    });
+    expect(await out).toBe("settled");
+  });
+
+  it("a room that settles by failing is settled too", async () => {
+    const c = clock();
+    const failed = Promise.reject(new Error("no host"));
+    expect(
+      await waitForMembers({
+        settled: failed,
+        first: never,
+        timeoutMs: 1,
+        graceMs: 1,
+        after: c.after,
+      }),
+    ).toBe("settled");
+  });
+
+  it("without any answer, waits out the timeout and no longer", async () => {
+    const c = clock();
+    const out = waitForMembers({
+      settled: never,
+      first: never,
+      timeoutMs: 30_000,
+      graceMs: 3000,
+      after: c.after,
+    });
+    await c.fire(30_000);
+    expect(await out).toBe("deadline");
+  });
+
+  it("after the first answer, the rest get only the grace", async () => {
+    const c = clock();
+    let answer!: () => void;
+    const first = new Promise<void>((r) => (answer = r));
+    const out = waitForMembers({
+      settled: never,
+      first,
+      timeoutMs: 30_000,
+      graceMs: 3000,
+      after: c.after,
+    });
+    answer();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(c.pending.map((p) => p.ms).sort()).toEqual([30_000, 3000].sort());
+    await c.fire(3000);
+    expect(await out).toBe("grace");
+  });
+
+  it("a room that settles inside the grace is settled, not grace", async () => {
+    const c = clock();
+    let done!: () => void;
+    const settled = new Promise<void>((r) => (done = r));
+    const out = waitForMembers({
+      settled,
+      first: Promise.resolve(),
+      timeoutMs: 30_000,
+      graceMs: 3000,
+      after: c.after,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    done();
+    expect(await out).toBe("settled");
+  });
+});
+
+describe("memberFailure", () => {
+  const base = {
+    dialed: true,
+    pending: true,
+    outcome: "grace" as const,
+    connError: null,
+    roomError: null,
+    waitedMs: 25_000,
+  };
+
+  it("this machine's own member, never dialed, has no failure", () => {
+    expect(memberFailure({ ...base, dialed: false })).toBeNull();
+  });
+
+  it("a member still silent when the grace ran out is no answer", () => {
+    expect(memberFailure(base)).toBe(NO_ANSWER);
+    expect(NO_ANSWER).toBe("no answer (offline or asleep)");
+  });
+
+  it("otherwise its own failure, then the room's, first line only", () => {
+    const conn = new Error("no WebRTC data channel came up within 25s\nmore");
+    const room = new Error("signaling closed");
+    expect(memberFailure({ ...base, pending: false, connError: conn, roomError: room })).toBe(
+      "no WebRTC data channel came up within 25s",
+    );
+    expect(memberFailure({ ...base, outcome: "settled", roomError: room })).toBe(
+      "signaling closed",
+    );
+  });
+
+  it("and at the deadline with nothing to say, the deadline", () => {
+    expect(memberFailure({ ...base, outcome: "deadline" })).toBe("no answer within 25s");
+  });
+});
+
+// A room with a minimum agent-yes version (lab/ui/cf/roomRouting.ts) refuses an
+// older viewer with 1008 and a reason; this viewer must say "update", not
+// "the room rotated".
+describe("a join refused for this agent-yes's version", () => {
+  const host = "s.example";
+  const sandbox = async (cause: string) => `SANDBOX-HINT(${cause})`;
+
+  it("recognises the signaling server's wording, with or without a version", () => {
+    for (const ver of ["1.320.0", ""])
+      expect(outdatedReason(ver, "1.330.0")).toMatch(OUTDATED_REASON);
+    expect("room rejected: forbidden").not.toMatch(OUTDATED_REASON);
+  });
+
+  it("says to update this agent-yes instead of re-adding the remote", async () => {
+    const err = closeError(opened(), 1008, outdatedReason("1.320.0", "1.330.0"));
+    expect(err.phase).toBe("rejected");
+    const text = await describeConnectFailure(err, host, sandbox);
+    expect(text).toContain("agent-yes 1.330.0+ required, got 1.320.0");
+    expect(text).toContain("older than the room admits");
+    expect(text).toContain("bun add -g");
+    expect(text).not.toContain("re-add the remote");
+  });
+
+  it("reads the version a roster entry carries, and leaves it out when there is none", () => {
+    expect(rosterMember({ peer: "h-aaaa", name: "alpha", ver: "1.330.0" })).toEqual({
+      peer: "h-aaaa",
+      name: "alpha",
+      ver: "1.330.0",
+    });
+    expect(rosterMember({ peer: "h-bbbb" })).toEqual({ peer: "h-bbbb", name: "" });
+    expect(rosterMember({ peer: "h-cccc", name: "gamma", ver: 7 })).toEqual({
+      peer: "h-cccc",
+      name: "gamma",
+    });
   });
 });

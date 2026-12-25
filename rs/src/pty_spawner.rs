@@ -176,7 +176,7 @@ fn is_native_windows_exe(program: &str) -> bool {
 /// callers can choose to skip the assignment rather than emit a blank value.
 /// `${VAR:-default}` falls back to `default` when VAR is unset/empty (and never
 /// marks the entry unresolved) — used for overridable defaults like the model.
-fn expand_env_vars(raw: &str, unresolved: &mut bool) -> String {
+pub(crate) fn expand_env_vars(raw: &str, unresolved: &mut bool) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find("${") {
@@ -210,7 +210,13 @@ fn expand_env_vars(raw: &str, unresolved: &mut bool) -> String {
 #[cfg(unix)]
 fn ioctl_terminal_size() -> Option<(u16, u16)> {
     use std::os::unix::io::AsRawFd;
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: stdout fd is passed with a properly initialized winsize out-pointer.
     if unsafe { libc::ioctl(std::io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut size) } == 0
         && size.ws_col > 0
         && size.ws_row > 0
@@ -265,6 +271,7 @@ pub fn enable_vt_input() -> Option<u32> {
         GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_INPUT,
         STD_INPUT_HANDLE,
     };
+    // SAFETY: Win32 console queries on STD_INPUT_HANDLE with a local u32 out-param.
     unsafe {
         let h = GetStdHandle(STD_INPUT_HANDLE);
         if h == INVALID_HANDLE_VALUE || h.is_null() {
@@ -288,6 +295,7 @@ pub fn enable_vt_input() -> Option<u32> {
 pub fn restore_console_input_mode(mode: u32) {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{GetStdHandle, SetConsoleMode, STD_INPUT_HANDLE};
+    // SAFETY: Win32 console restore on STD_INPUT_HANDLE using previously saved flags.
     unsafe {
         let h = GetStdHandle(STD_INPUT_HANDLE);
         if h != INVALID_HANDLE_VALUE && !h.is_null() {
@@ -404,6 +412,79 @@ fn agent_nice_value() -> i32 {
         .clamp(0, 19)
 }
 
+/// The nice(1) programs that can give the agent its nice from inside its own
+/// process, before it execs. Absolute paths: the agent's PATH may be overridden.
+#[cfg(unix)]
+const NICE_PROGRAMS: [&str; 2] = ["/usr/bin/nice", "/bin/nice"];
+
+/// This process's own nice, `None` when getpriority fails (its -1 is a valid
+/// nice, so errno is cleared first and read after).
+#[cfg(unix)]
+fn own_nice() -> Option<i32> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        // SAFETY: __error returns this thread's errno pointer on Darwin.
+        unsafe { libc::__error() }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        // SAFETY: __errno_location returns this thread's errno pointer on Linux/Android.
+        unsafe { libc::__errno_location() }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        std::ptr::null_mut()
+    }
+    // SAFETY: errno_ptr() is non-null checked before dereferencing; getpriority is plain libc.
+    unsafe {
+        let errno = errno_ptr();
+        if errno.is_null() {
+            return None;
+        }
+        *errno = 0;
+        let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
+        if nice == -1 && *errno != 0 {
+            return None;
+        }
+        Some(nice)
+    }
+}
+
+/// The command prefix that starts the agent already at `nice`:
+/// `[nice(1), "-n", <nice - our nice>]`, so the agent's process lowers its own
+/// priority before it execs the agent, and every later exec (a `#!/usr/bin/env
+/// node` script's env → node) copies the value from the process itself.
+///
+/// Renicing the agent from outside after the spawn is not enough on macOS: XNU's
+/// exec clones a new proc (copying `p_nice`) before it loads the image and
+/// switches the pid over to the clone only afterwards, so a `setpriority` from
+/// the parent that lands in between changes the old proc and is lost — the agent
+/// keeps the runner's nice. nice(1) only takes a relative increment; ours is
+/// fixed, so the increment gives the absolute value. `None` (renice from outside,
+/// the old way) when there is nothing to lower (`nice` is 0 or not above ours —
+/// raising priority back needs privilege, and nice(1) would print its failure
+/// into the agent's terminal) or no nice(1) exists. Mirrors ts/agentNice.ts's
+/// `niceCommand`.
+#[cfg(unix)]
+fn nice_prefix(nice: i32) -> Option<[String; 3]> {
+    if nice <= 0 {
+        return None;
+    }
+    let increment = nice - own_nice()?;
+    if increment <= 0 {
+        return None;
+    }
+    let program = NICE_PROGRAMS
+        .iter()
+        .find(|p| std::path::Path::new(p).is_file())?;
+    Some([program.to_string(), "-n".into(), increment.to_string()])
+}
+
 /// Best-effort: lower a freshly-spawned agent process's scheduling priority to
 /// `nice` so it yields CPU to the interactive `ay serve` daemon under load. The
 /// child's threads/descendants inherit it. Never errors — a scheduling hint must
@@ -420,10 +501,12 @@ fn deprioritize_pid(pid: u32, nice: i32) {
         return;
     }
     #[cfg(unix)]
+    // SAFETY: best-effort scheduling hint on a spawned child pid.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, pid, nice);
     }
     #[cfg(windows)]
+    // SAFETY: opens the process with PROCESS_SET_INFORMATION, updates priority, and closes the handle.
     unsafe {
         use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
         use windows_sys::Win32::System::Threading::{
@@ -511,6 +594,15 @@ impl PtyContext {
         Ok(self.child.wait()?)
     }
 
+    /// Ask the child to stop (SIGTERM, to its own pid); false when there is none.
+    pub fn terminate(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.process_id().and_then(signalable_pid) {
+            return unsafe { libc::kill(pid, libc::SIGTERM) } == 0;
+        }
+        false
+    }
+
     /// Kill the child process (and its whole process group).
     pub fn kill(&mut self) -> Result<()> {
         self.reap_group(); // take leaked descendants (a `yes | cmd`, etc.) with it
@@ -527,15 +619,18 @@ impl PtyContext {
     /// processes outside this agent's session.
     pub fn reap_group(&self) {
         #[cfg(unix)]
-        if let Some(pid) = self.child.process_id() {
-            let pid = pid as i32;
+        if let Some(pid) = self.child.process_id().and_then(signalable_pid) {
             // Resolve the child's group; fall back to its pid (== pgid for a
             // session leader) if it has already exited and getpgid fails.
             let pgid = unsafe { libc::getpgid(pid) };
             let target = if pgid > 0 { pgid } else { pid };
-            // Negative target == "every process in group `target`".
-            unsafe {
-                libc::kill(-target, libc::SIGKILL);
+            // Negative target == "every process in group `target`", and
+            // `kill(-1, ..)` would hit every process this user owns, so a
+            // group of 0 or 1 is never signalled.
+            if target > 1 {
+                unsafe {
+                    libc::kill(-target, libc::SIGKILL);
+                }
             }
         }
     }
@@ -553,6 +648,252 @@ impl PtyContext {
         })?;
         Ok(())
     }
+
+    /// Raw file descriptor of the PTY master (Unix only), used for hot-upgrade
+    /// `execve()` handoff.
+    pub fn master_raw_fd(&self) -> Option<i32> {
+        #[cfg(unix)]
+        {
+            self.master.as_raw_fd()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+struct AdoptedMasterPty {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl MasterPty for AdoptedMasterPty {
+    fn resize(&self, size: PtySize) -> Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let ws = libc::winsize {
+            ws_row: size.rows,
+            ws_col: size.cols,
+            ws_xpixel: size.pixel_width,
+            ws_ypixel: size.pixel_height,
+        };
+        // SAFETY: valid winsize pointer passed to TIOCSWINSZ on the PTY master fd.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TIOCSWINSZ, &ws) } != 0 {
+            return Err(anyhow!(
+                "TIOCSWINSZ failed on adopted PTY: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn get_size(&self) -> Result<PtySize> {
+        use std::os::unix::io::AsRawFd;
+        let mut ws = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: valid winsize out-pointer passed to TIOCGWINSZ on the PTY master fd.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } != 0 {
+            return Err(anyhow!(
+                "TIOCGWINSZ failed on adopted PTY: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(PtySize {
+            rows: ws.ws_row,
+            cols: ws.ws_col,
+            pixel_width: ws.ws_xpixel,
+            pixel_height: ws.ws_ypixel,
+        })
+    }
+
+    fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>> {
+        Ok(Box::new(self.file.try_clone()?))
+    }
+
+    fn take_writer(&self) -> Result<Box<dyn Write + Send>> {
+        Ok(Box::new(self.file.try_clone()?))
+    }
+
+    fn process_group_leader(&self) -> Option<libc::pid_t> {
+        use std::os::unix::io::AsRawFd;
+        let pgrp = unsafe { libc::tcgetpgrp(self.file.as_raw_fd()) };
+        if pgrp > 0 {
+            Some(pgrp)
+        } else {
+            None
+        }
+    }
+
+    fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        Some(self.file.as_raw_fd())
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct AdoptedChild {
+    pid: u32,
+    exited: Option<portable_pty::ExitStatus>,
+}
+
+#[cfg(unix)]
+impl AdoptedChild {
+    fn decode_wait_status(status: libc::c_int) -> portable_pty::ExitStatus {
+        if libc::WIFEXITED(status) {
+            portable_pty::ExitStatus::with_exit_code(libc::WEXITSTATUS(status) as u32)
+        } else if libc::WIFSIGNALED(status) {
+            portable_pty::ExitStatus::with_signal(&format!("signal {}", libc::WTERMSIG(status)))
+        } else {
+            portable_pty::ExitStatus::with_exit_code(1)
+        }
+    }
+}
+
+#[cfg(unix)]
+impl portable_pty::ChildKiller for AdoptedChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        if let Some(pid) = signalable_pid(self.pid) {
+            let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(AdoptedChild {
+            pid: self.pid,
+            exited: self.exited.clone(),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl portable_pty::Child for AdoptedChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        if let Some(ref st) = self.exited {
+            return Ok(Some(st.clone()));
+        }
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(self.pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        if rc == 0 {
+            Ok(None)
+        } else if rc == self.pid as libc::pid_t {
+            let st = Self::decode_wait_status(status);
+            self.exited = Some(st.clone());
+            Ok(Some(st))
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                let st = portable_pty::ExitStatus::with_exit_code(0);
+                self.exited = Some(st.clone());
+                Ok(Some(st))
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        if let Some(ref st) = self.exited {
+            return Ok(st.clone());
+        }
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(self.pid as libc::pid_t, &mut status, 0) };
+        if rc == self.pid as libc::pid_t {
+            let st = Self::decode_wait_status(status);
+            self.exited = Some(st.clone());
+            Ok(st)
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                let st = portable_pty::ExitStatus::with_exit_code(0);
+                self.exited = Some(st.clone());
+                Ok(st)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+}
+
+/// Adopt an inherited PTY master fd and live child PID after an in-place
+/// `execve()` hot-upgrade (Unix only).
+#[cfg(unix)]
+pub fn adopt_pty(master_fd: i32, child_pid: u32) -> Result<PtyContext> {
+    use std::os::unix::io::FromRawFd;
+
+    agent_yes::hot_upgrade::set_cloexec(master_fd)
+        .map_err(|e| anyhow!("Failed to re-set FD_CLOEXEC on adopted PTY fd {master_fd}: {e}"))?;
+
+    // SAFETY: `master_fd` was inherited from the pre-execve wrapper and is now
+    // exclusively owned by this AdoptedMasterPty.
+    let file = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    let master: Box<dyn MasterPty + Send> = Box::new(AdoptedMasterPty { file });
+    let mut reader = master.try_clone_reader()?;
+    let writer = master.take_writer()?;
+    let child: Box<dyn portable_pty::Child + Send + Sync> = Box::new(AdoptedChild {
+        pid: child_pid,
+        exited: None,
+    });
+
+    let (output_tx, output_rx) = mpsc::unbounded_channel::<String>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut partial = Vec::new();
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let combined;
+                    let bytes: &[u8] = if partial.is_empty() {
+                        &buf[..n]
+                    } else {
+                        partial.extend_from_slice(&buf[..n]);
+                        combined = std::mem::take(&mut partial);
+                        &combined
+                    };
+                    let (valid, leftover) = extract_valid_utf8(bytes);
+                    if !valid.is_empty() && output_tx.send(valid.to_string()).is_err() {
+                        break;
+                    }
+                    partial = leftover.to_vec();
+                }
+                Err(e) => {
+                    debug!("Adopted PTY read error: {}", e);
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(PtyContext {
+        master,
+        child,
+        output_rx,
+        writer: Arc::new(Mutex::new(writer)),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn adopt_pty(_master_fd: i32, _child_pid: u32) -> Result<PtyContext> {
+    Err(anyhow!(
+        "PTY hot-upgrade adopt mode is only supported on Unix"
+    ))
 }
 
 /// Spawn an agent process in a PTY
@@ -562,6 +903,7 @@ pub async fn spawn_agent(
     config: &CliConfig,
     cwd: &str,
     verbose: bool,
+    resume_scope: Option<&(std::path::PathBuf, std::path::PathBuf)>,
 ) -> Result<PtyContext> {
     let pty_system = native_pty_system();
 
@@ -615,7 +957,24 @@ pub async fn spawn_agent(
         c.arg(binary);
         c
     };
-    #[cfg(not(target_os = "windows"))]
+    // Unix: the agent starts under nice(1) at its nice already (see nice_prefix);
+    // where that is not possible it is reniced from outside after the spawn.
+    #[cfg(unix)]
+    let nice = agent_nice_value();
+    #[cfg(unix)]
+    let niced_by = nice_prefix(nice);
+    #[cfg(unix)]
+    let mut cmd = match &niced_by {
+        Some([program, flag, increment]) => {
+            let mut c = CommandBuilder::new(program);
+            c.arg(flag);
+            c.arg(increment);
+            c.arg(binary);
+            c
+        }
+        None => CommandBuilder::new(binary),
+    };
+    #[cfg(not(any(unix, target_os = "windows")))]
     let mut cmd = CommandBuilder::new(binary);
     for arg in args {
         cmd.arg(arg);
@@ -652,13 +1011,15 @@ pub async fn spawn_agent(
     // COLORTERM: neither the daemon (no controlling terminal) nor the recovered
     // login-shell env (captured without a tty) carries them — those vars are set
     // by the terminal emulator, not by the shell. Without them the wrapped CLI
-    // renders colorless in the web console. Fill only when absent so a
-    // terminal-launched agent keeps its real values (e.g. xterm-256color, tmux).
-    if std::env::var_os("TERM").is_none() {
-        cmd.env("TERM", "xterm-256color");
-    }
-    if std::env::var_os("COLORTERM").is_none() {
-        cmd.env("COLORTERM", "truecolor");
+    // renders colorless in the web console. An agent's shell tool passes
+    // TERM=dumb instead, and codex then stops at a "Continue anyway? [y/N]"
+    // prompt. Replace only an unusable TERM so a terminal-launched agent keeps
+    // its real values (e.g. xterm-256color, tmux).
+    for (key, value) in pty_terminal_env(
+        std::env::var_os("TERM").as_deref(),
+        std::env::var_os("COLORTERM").as_deref(),
+    ) {
+        cmd.env(key, value);
     }
 
     // Inject per-CLI env (e.g. glm → Z.AI endpoint). Expand ${VAR} against the
@@ -675,14 +1036,17 @@ pub async fn spawn_agent(
     }
 
     if verbose {
-        debug!(
-            "Spawning {} with args: {:?} in directory: {}",
-            binary, args, cwd
-        );
+        debug!("Spawning {} ({} arguments)", cli, args.len());
     }
 
     info!("Starting {} agent in {}...", cli, cwd);
 
+    // Check again at spawn. Passing the resolved path keeps a later change
+    // to the original symlink from redirecting the resumed child.
+    if let Some((home, original)) = resume_scope {
+        anyhow::ensure!(home.canonicalize()? == *original, "Codex home changed");
+        cmd.env("CODEX_HOME", original);
+    }
     // Spawn the child
     let child = slave.spawn_command(cmd)?;
 
@@ -693,10 +1057,17 @@ pub async fn spawn_agent(
     // The child's threads/descendants inherit it. Configurable via
     // AGENT_YES_AGENT_NICE (0..19, default 5, 0 = off). Mirrors ts/agentNice.ts.
     //
-    // Unix: setpriority(PRIO_PROCESS, nice). Windows: SetPriorityClass — a mild
-    // nice (1..9) maps to BELOW_NORMAL, a strong one (>=10) to IDLE, matching how
-    // the TS runtime's os.setPriority collapses nice → a Windows priority class.
-    #[cfg(any(unix, windows))]
+    // Unix: nice(1) in front of the agent (nice_prefix), else setpriority(
+    // PRIO_PROCESS, nice) from here. Windows: SetPriorityClass — a mild nice
+    // (1..9) maps to BELOW_NORMAL, a strong one (>=10) to IDLE, matching how the
+    // TS runtime's os.setPriority collapses nice → a Windows priority class.
+    #[cfg(unix)]
+    if niced_by.is_none() {
+        if let Some(child_pid) = child.process_id() {
+            deprioritize_pid(child_pid, nice);
+        }
+    }
+    #[cfg(windows)]
     if let Some(child_pid) = child.process_id() {
         deprioritize_pid(child_pid, agent_nice_value());
     }
@@ -776,6 +1147,41 @@ pub async fn spawn_agent(
     })
 }
 
+/// True when a TERM value names a real terminal. Unset, blank and `dumb` do
+/// not: an agent's shell tool or cron often hands ay `TERM=dumb`, and a TUI
+/// child then refuses to start (codex stops at `TERM is set to "dumb" ...
+/// Continue anyway? [y/N]`) or draws without colour.
+pub(crate) fn is_usable_term(term: Option<&std::ffi::OsStr>) -> bool {
+    match term.and_then(|t| t.to_str()) {
+        Some(t) => {
+            let t = t.trim();
+            !t.is_empty() && t != "dumb"
+        }
+        // Non-UTF-8 TERM: not ours to judge, keep it.
+        None => term.is_some(),
+    }
+}
+
+/// The TERM/COLORTERM overrides a PTY child needs. The child runs in a real
+/// (xterm-emulated) terminal even when ay itself was launched without one, so
+/// an unusable TERM becomes xterm-256color and a missing or blank COLORTERM
+/// becomes truecolor. A real TERM the user set (tmux, screen, ...) is kept.
+/// Mirrors `fillPtyTerminalEnv` in ts/sessionEnv.ts.
+pub(crate) fn pty_terminal_env(
+    term: Option<&std::ffi::OsStr>,
+    colorterm: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    if !is_usable_term(term) {
+        out.push(("TERM", "xterm-256color"));
+    }
+    let colorterm_blank = colorterm.is_none_or(|c| c.to_str().is_some_and(|c| c.trim().is_empty()));
+    if colorterm_blank {
+        out.push(("COLORTERM", "truecolor"));
+    }
+    out
+}
+
 /// Check if error is "command not found".
 ///
 /// Used by the auto-install path; called only when `--install` triggers a
@@ -797,7 +1203,8 @@ pub fn extract_valid_utf8(bytes: &[u8]) -> (&str, &[u8]) {
         Ok(s) => (s, &[]),
         Err(e) => {
             let valid_up_to = e.valid_up_to();
-            let valid_str = unsafe { std::str::from_utf8_unchecked(&bytes[..valid_up_to]) };
+            let valid_str = std::str::from_utf8(&bytes[..valid_up_to])
+                .expect("valid_up_to guarantees valid UTF-8");
             match e.error_len() {
                 // Incomplete sequence at end — return as leftover for next read
                 None => (valid_str, &bytes[valid_up_to..]),
@@ -812,8 +1219,26 @@ pub fn extract_valid_utf8(bytes: &[u8]) -> (&str, &[u8]) {
     }
 }
 
+/// `pid` as a `pid_t` that names exactly one ordinary process: not 0 (our own
+/// group), not 1 (init), and not a `u32` that wraps negative (a group, or -1
+/// for every process we may signal).
+#[cfg(unix)]
+fn signalable_pid(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|p| *p > 1)
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn only_a_single_ordinary_pid_is_signalled() {
+        assert_eq!(super::signalable_pid(0), None);
+        assert_eq!(super::signalable_pid(1), None);
+        assert_eq!(super::signalable_pid(u32::MAX), None);
+        assert_eq!(super::signalable_pid(1 << 31), None);
+        assert_eq!(super::signalable_pid(1111), Some(1111));
+    }
+
     use super::*;
     use std::sync::Mutex;
 
@@ -1016,6 +1441,40 @@ mod tests {
             Some(OsStr::new("999")),
             "AGENT_YES_PID is re-stamped, not stripped"
         );
+    }
+
+    #[test]
+    fn test_pty_terminal_env_replaces_dumb_and_missing_term() {
+        use std::ffi::OsStr;
+        let both = vec![("TERM", "xterm-256color"), ("COLORTERM", "truecolor")];
+        // A tool shell's TERM=dumb, an unset TERM, and a blank one all get a real terminal.
+        assert_eq!(pty_terminal_env(Some(OsStr::new("dumb")), None), both);
+        assert_eq!(pty_terminal_env(None, None), both);
+        assert_eq!(
+            pty_terminal_env(Some(OsStr::new(" ")), Some(OsStr::new(""))),
+            both
+        );
+        // COLORTERM the caller set survives even when TERM is replaced.
+        assert_eq!(
+            pty_terminal_env(Some(OsStr::new("dumb")), Some(OsStr::new("truecolor"))),
+            vec![("TERM", "xterm-256color")]
+        );
+    }
+
+    #[test]
+    fn test_pty_terminal_env_keeps_a_real_term() {
+        use std::ffi::OsStr;
+        assert!(
+            pty_terminal_env(Some(OsStr::new("tmux-256color")), Some(OsStr::new("24bit")))
+                .is_empty()
+        );
+        assert_eq!(
+            pty_terminal_env(Some(OsStr::new("screen")), None),
+            vec![("COLORTERM", "truecolor")]
+        );
+        assert!(is_usable_term(Some(OsStr::new("xterm-256color"))));
+        assert!(!is_usable_term(Some(OsStr::new("dumb"))));
+        assert!(!is_usable_term(None));
     }
 
     #[test]
@@ -1403,6 +1862,37 @@ mod tests {
             assert_eq!(agent_nice_value(), want, "AGENT_YES_AGENT_NICE={raw:?}");
         }
         std::env::remove_var("AGENT_YES_AGENT_NICE");
+    }
+
+    /// The agent runs at its nice from its first instruction on, through an exec
+    /// chain like a `#!/usr/bin/env node` script's: no renice from outside is
+    /// involved, so no exec can lose it (the macOS race nice_prefix exists for).
+    #[cfg(unix)]
+    #[test]
+    fn nice_prefix_starts_the_agent_at_its_nice() {
+        let ours = own_nice().expect("getpriority");
+        assert!(nice_prefix(0).is_none(), "nice 0 turns the renice off");
+        assert!(nice_prefix(ours).is_none(), "nothing to lower");
+        if ours >= 19 {
+            return;
+        }
+        // A configured nice is 1..19; the macOS runners run at -10.
+        let want = (ours.max(0) + 3).min(19);
+        let prefix = nice_prefix(want).expect("a nice(1) on this system");
+        assert_eq!(prefix[1], "-n");
+        assert_eq!(prefix[2], (want - ours).to_string());
+        for _ in 0..20 {
+            let out = std::process::Command::new(&prefix[0])
+                .args(&prefix[1..])
+                .args(["/bin/sh", "-c", "exec /bin/sh -c 'ps -o nice= -p $$'"])
+                .output()
+                .expect("run the agent under nice(1)");
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                want.to_string()
+            );
+        }
     }
 
     // Runtime proof the Windows FFI actually works on this box (not just compiles):

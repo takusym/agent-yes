@@ -75,10 +75,37 @@ pub fn touch_stdin_activity(pid: u32) {
     let _ = std::fs::write(&path, now_ms.to_string());
 }
 
+/// Marker for AUTOMATED delivered input (`ay send`, console composer, stream
+/// sends): `activity/<pid>.input`. Kept separate from `<pid>.stdin`, which is
+/// strictly human terminal typing — `is_user_typing` reads only `.stdin`, so an
+/// automated send never trips the typing badge or send backoff. Idle clocks use
+/// the max of the two.
+pub fn input_activity_path(pid: u32) -> Option<PathBuf> {
+    crate::log_files::global_dir().map(|dir| dir.join("activity").join(format!("{}.input", pid)))
+}
+
+/// Stamp the delivered-input marker with the current unix-ms. Best-effort.
+pub fn touch_input_activity(pid: u32) {
+    let Some(path) = input_activity_path(pid) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let _ = std::fs::write(&path, now_ms.to_string());
+}
+
 /// Remove the activity marker on agent exit so a dead pid's stale timestamp
 /// can't linger and mislead a later reader.
 pub fn cleanup_stdin_activity(pid: u32) {
     if let Some(path) = stdin_activity_path(pid) {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Some(path) = input_activity_path(pid) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -89,25 +116,42 @@ pub fn cleanup_stdin_activity(pid: u32) {
 /// the chip), but the reaper prunes it so the `activity/` dir doesn't accumulate
 /// dead entries. Removes every `<pid>.stdin` whose pid `is_alive` reports dead.
 pub fn prune_stale_activity_markers(is_alive: impl Fn(u32) -> bool) {
+    let _ = prune_stale_activity_markers_with_options(is_alive, false);
+}
+
+/// Same as [`prune_stale_activity_markers`], returning the number of stale
+/// markers found (and removed unless `dry_run` is true).
+pub fn prune_stale_activity_markers_with_options(
+    is_alive: impl Fn(u32) -> bool,
+    dry_run: bool,
+) -> usize {
     let Some(dir) = crate::log_files::global_dir().map(|d| d.join("activity")) else {
-        return;
+        return 0;
     };
     let Ok(entries) = std::fs::read_dir(&dir) else {
-        return; // no activity dir yet — nothing to prune
+        return 0; // no activity dir yet — nothing to prune
     };
+    let mut pruned = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(pid) = name
             .to_str()
-            .and_then(|n| n.strip_suffix(".stdin"))
+            .and_then(|n| {
+                n.strip_suffix(".stdin")
+                    .or_else(|| n.strip_suffix(".input"))
+            })
             .and_then(|p| p.parse::<u32>().ok())
         else {
             continue; // not a <pid>.stdin marker
         };
         if !is_alive(pid) {
-            let _ = std::fs::remove_file(entry.path());
+            pruned += 1;
+            if !dry_run {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
+    pruned
 }
 
 /// Create the FIFO (idempotent — if it already exists from a stale run, unlink first).
@@ -124,6 +168,7 @@ pub fn create_fifo(path: &Path) -> std::io::Result<()> {
     let cpath = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // mode 0600 — same as $HOME/.ssh defaults; only the owner can write.
+    // SAFETY: `cpath` is a valid NUL-terminated path string created above.
     let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
@@ -209,8 +254,47 @@ pub fn spawn_fifo_reader(
     path: PathBuf,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let (handle, _fd) = spawn_fifo_reader_with_fd(path, tx)?;
+    Ok(handle)
+}
+
+/// Same as [`spawn_fifo_reader`], also returning the raw `O_RDWR` keepalive fd
+/// so hot-upgrade can clear `FD_CLOEXEC` and hand it across `execve()`.
+#[cfg(unix)]
+pub fn spawn_fifo_reader_with_fd(
+    path: PathBuf,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> std::io::Result<(std::thread::JoinHandle<()>, i32)> {
+    use std::os::unix::io::AsRawFd;
     let file = open_for_reading(&path)?;
-    let handle = std::thread::spawn(move || {
+    let fd = file.as_raw_fd();
+    let handle = spawn_fifo_reader_from_file(file, path, tx);
+    Ok((handle, fd))
+}
+
+/// Adopt an inherited `O_RDWR` FIFO fd after hot-upgrade `execve()`, re-setting
+/// `FD_CLOEXEC` and resuming the reader thread without reopening or unlinking.
+#[cfg(unix)]
+pub fn spawn_fifo_reader_from_fd(
+    fd: i32,
+    path: PathBuf,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use std::os::unix::io::FromRawFd;
+    crate::hot_upgrade::set_cloexec(fd)?;
+    // SAFETY: `fd` was inherited from the pre-execve wrapper via HandoffState
+    // and is exclusively owned by this adopted reader.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    Ok(spawn_fifo_reader_from_file(file, path, tx))
+}
+
+#[cfg(unix)]
+fn spawn_fifo_reader_from_file(
+    file: std::fs::File,
+    path: PathBuf,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
         use std::io::Read;
         let mut reader = file;
         let mut buf = [0u8; 4096];
@@ -232,8 +316,7 @@ pub fn spawn_fifo_reader(
                 }
             }
         }
-    });
-    Ok(handle)
+    })
 }
 
 /// Windows counterpart: a server-side Win32 named pipe. The thread runs its
@@ -431,6 +514,30 @@ mod tests {
         assert!(p.ends_with("fifo/42.stdin"));
         let parent = p.parent().unwrap();
         assert!(parent.ends_with("fifo"));
+    }
+
+    #[test]
+    fn test_input_activity_marker_is_separate_from_stdin() {
+        let _guard = crate::log_files::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("AGENT_YES_HOME");
+        std::env::set_var("AGENT_YES_HOME", dir.path());
+
+        touch_input_activity(4343);
+        assert!(input_activity_path(4343).unwrap().exists());
+        assert!(
+            !stdin_activity_path(4343).unwrap().exists(),
+            "automated input must not write the human .stdin marker"
+        );
+        cleanup_stdin_activity(4343);
+        assert!(!input_activity_path(4343).unwrap().exists());
+
+        match prev {
+            Some(v) => std::env::set_var("AGENT_YES_HOME", v),
+            None => std::env::remove_var("AGENT_YES_HOME"),
+        }
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! CLI tool configuration module
 
 use crate::config_loader::{
-    compile_regex_list, load_cascading_config, CliConfigOverride, ConfigFile,
-    InstallConfigOverride, RegexSource,
+    compile_regex_list, compile_screen_patterns, load_cascading_config, CliConfigOverride,
+    ConfigFile, InstallConfigOverride, RegexSource,
 };
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
@@ -98,6 +98,10 @@ pub struct CliConfig {
     /// Liveness window in ms: if we send stdin and the agent produces no PTY
     /// output within this window, mark it `unresponsive`. 0 = disabled.
     pub unresponsive_timeout_ms: u64,
+    /// Ride out an account quota cap (agy's "Individual quota reached" banner):
+    /// read `/usage`, resend the interrupted input on a backoff ladder capped at
+    /// the reset, and publish the wait to `ay ls`. See quota_wait.rs.
+    pub quota_wait: bool,
 }
 
 /// Built-in no-output watchdog timeout when a CLI doesn't override it. Generous
@@ -178,11 +182,11 @@ fn build_cli_config(raw: CliConfigOverride) -> Result<CliConfig> {
         bunx: raw.bunx.unwrap_or(false),
         system_prompt: raw.system_prompt,
         system: raw.system,
-        ready: compile_regex_list(raw.ready)?,
+        ready: compile_screen_patterns(raw.ready, true)?,
         working: compile_regex_list(raw.working)?,
-        enter: compile_regex_list(raw.enter)?,
-        enter_exclude: compile_regex_list(raw.enter_exclude)?,
-        fatal: compile_regex_list(raw.fatal)?,
+        enter: compile_screen_patterns(raw.enter, true)?,
+        enter_exclude: compile_screen_patterns(raw.enter_exclude, true)?,
+        fatal: compile_screen_patterns(raw.fatal, true)?,
         auto_retry: compile_regex_list(raw.auto_retry)?,
         update_available: compile_regex_list(raw.update_available)?,
         typing_respond: compile_typing_respond(raw.typing_respond)?,
@@ -197,6 +201,7 @@ fn build_cli_config(raw: CliConfigOverride) -> Result<CliConfig> {
         needs_input: compile_regex_list(raw.needs_input)?,
         scrolled_up: compile_regex_list(raw.scrolled_up)?,
         unresponsive_timeout_ms: raw.unresponsive_timeout_ms.unwrap_or(0),
+        quota_wait: raw.quota_wait.unwrap_or(false),
     })
 }
 
@@ -327,6 +332,28 @@ mod tests {
             .any(|rx| rx.is_match(" Confirm   Cancel        ⇆ select  enter confirm")));
         // The prompt goes via --prompt (positional arg is a project dir).
         assert_eq!(config.prompt_arg, "--prompt");
+    }
+
+    /// First-run onboarding (fresh HOME): the theme picker is auto-answered
+    /// with Enter and reads as needs_input while on screen; the login-method
+    /// menu is needs_input and is never auto-answered.
+    #[test]
+    fn test_claude_first_run_onboarding_patterns() {
+        let theme = "Let's get started.\n Choose the text style that looks best with your terminal\n To change this later, run /theme\n   Auto (match terminal)\n ❯ ✔ Dark mode\n   Light mode\n   Dark mode (colorblind-friendly)";
+        let login = "Select login method:\n\n ❯ 1. Claude account with subscription · Individual, Team, or Enterprise\n   2. Anthropic Console account · API usage billing";
+        for cli in ["claude", "glm"] {
+            let c = get_cli_config(cli).unwrap();
+            assert!(c.enter.iter().any(|rx| rx.is_match(theme)), "{cli}");
+            assert!(
+                c.enter
+                    .iter()
+                    .any(|rx| rx.is_match(" ❯ ✔ Auto (match terminal)")),
+                "{cli}"
+            );
+            assert!(c.needs_input.iter().any(|rx| rx.is_match(theme)), "{cli}");
+            assert!(c.needs_input.iter().any(|rx| rx.is_match(login)), "{cli}");
+            assert!(!c.enter.iter().any(|rx| rx.is_match(login)), "{cli}");
+        }
     }
 
     #[test]
@@ -542,15 +569,136 @@ mod tests {
     }
 
     #[test]
+    fn opencode_auto_allows_the_first_permission_dialog() {
+        let config = get_cli_config("opencode").unwrap();
+        let screen = "  \u{2503}  \u{25b3} Permission required\n  \u{2503}    \u{2190} Access external directory ~/.bun/bin\n  \u{2503}\n  \u{2503}  Patterns\n  \u{2503}  - /home/alice/.bun/bin/*\n  \u{2503}   Allow once   Allow always   Reject      ctrl+f fullscreen  \u{21c6} select  enter con\n";
+        assert!(config.enter.iter().any(|p| p.is_match(screen)));
+        assert!(!config
+            .enter
+            .iter()
+            .any(|p| p.is_match("we discussed Permission required dialogs")));
+    }
+
+    #[test]
+    fn prompt_patterns_match_at_the_start_of_any_rendered_row() {
+        // Plain-string patterns anchored with `^` match at the start of ANY
+        // rendered row (the screen is matched as one multi-line string), but
+        // never mid-row. Checked on one `ready` and one `enter` pattern.
+        let copilot = get_cli_config("copilot").unwrap();
+        assert!(copilot.ready.iter().any(|p| p.is_match("Header\n  > ")));
+        assert!(!copilot.ready.iter().any(|p| p.is_match("prefix  > ")));
+        let amp = get_cli_config("amp").unwrap();
+        assert!(amp
+            .enter
+            .iter()
+            .any(|p| p.is_match("Header\n ▸ Approve  Deny")));
+        assert!(!amp
+            .enter
+            .iter()
+            .any(|p| p.is_match("prefix ▸ Approve  Deny")));
+    }
+
+    #[test]
     fn test_grok_config() {
         let config = get_cli_config("grok").unwrap();
         assert_eq!(config.prompt_arg, "last-arg");
         assert!(config.binary.is_none());
-        assert!(config.install.npm.is_some());
-        assert!(!config.ready.is_empty());
-        assert!(!config.enter.is_empty());
+        // xAI's official CLI (@xai-official/grok): approvals are skipped via
+        // --always-approve, and -c continues the cwd's last session.
+        assert!(config
+            .install
+            .npm
+            .as_deref()
+            .unwrap()
+            .contains("@xai-official/grok"));
+        assert_eq!(config.yes_args, vec!["--always-approve".to_string()]);
+        assert_eq!(config.restore_args, vec!["-c".to_string()]);
+        // Footers captured live on grok 1.0.92-1.0.100.
+        let idle = [
+            "  \u{2502} \u{276f}  \u{2502}\n  Shift+Tab:mode  \u{2502}  Ctrl+x:shortcuts\n",
+            "  Enter:send  \u{2502}  Alt+Enter:newline  \u{2502}  Shift+Tab:mode  \u{2502}  Ctrl+x:shortcuts\n",
+            "  Output mentioned [stop], Ctrl+c:cancel, and Ctrl+;:queue in prose.\n  Shift+Tab:mode  \u{2502}  Ctrl+x:shortcuts\n",
+        ];
+        let busy = [
+            "  Shift+Tab:mode  \u{2502}  Ctrl+c:cancel  \u{2502}  Ctrl+x:shortcuts\n",
+            "  Shift+Tab:mode  \u{2502}  Ctrl+;:queue  \u{2502}  Ctrl+x:shortcuts\n",
+            "  Enter:queue  \u{2502}  Alt+Enter:newline  \u{2502}  Shift+Tab:mode  \u{2502}  Ctrl+c:cancel\n",
+            "  \u{2834} Waiting for response\u{2026} 0.1s        12s \u{21e3}18.4k [stop]\n",
+        ];
+        for screen in idle {
+            assert!(
+                config.ready.iter().any(|p| p.is_match(screen)),
+                "idle: {screen}"
+            );
+            assert!(
+                !config.working.iter().any(|p| p.is_match(screen)),
+                "idle: {screen}"
+            );
+        }
+        for screen in busy {
+            assert!(
+                !config.ready.iter().any(|p| p.is_match(screen)),
+                "busy: {screen}"
+            );
+            assert!(
+                config.working.iter().any(|p| p.is_match(screen)),
+                "busy: {screen}"
+            );
+        }
+        // The trust dialog is answered with `y` + Backspace, so a resent key
+        // that lands in the prompt box after the dialog closed erases itself.
+        let trust_patterns = &config.typing_respond["y\u{7f}"];
+        let triggers_trust = |screen: &str| {
+            !config.enter_exclude.iter().any(|p| p.is_match(screen))
+                && trust_patterns.iter().any(|p| p.is_match(screen))
+        };
+        let full_dialog = concat!(
+            "          Do you trust the contents of this directory?\n",
+            "                      /tmp/sample-project\n",
+            "\n",
+            "  Grok Build may run or modify contents in this directory,\n",
+            "                     posing security risks.\n",
+            "\n",
+            "             Yes, proceed                 y\n",
+            "             No, quit                     n\n",
+        );
+        let minimal_dialog = concat!(
+            "Do you trust the contents of this directory?\n",
+            "/tmp/sample-project\n",
+            "\n",
+            "Grok Build may run or modify contents in this directory,\n",
+            "posing security risks.\n",
+            "\n",
+            "y  Yes, proceed\n",
+            "n  No, quit\n",
+        );
+        assert!(
+            triggers_trust(full_dialog),
+            "full trust dialog should match"
+        );
+        assert!(
+            triggers_trust(minimal_dialog),
+            "minimal trust dialog should match"
+        );
+        // Negative controls: ordinary prose, isolated question, quoted dialog
+        // text, and a stale dialog left above an active session prompt/footer.
+        let negative_screens = [
+            "Do you trust the contents of this directory?",
+            "The documentation says \"Do you trust the contents of this directory?\" is shown on first launch.\nShift+Tab:mode │ Ctrl+x:shortcuts\n",
+            "The documentation says \"Do you trust the contents of this directory?\" is shown on first launch.\n",
+            "> Do you trust the contents of this directory?\n> /tmp/sample-project\n> Yes, proceed                 y\n> No, quit                     n\n",
+            "\"Do you trust the contents of this directory?\"\n\"Yes, proceed  y\"\n\"No, quit  n\"\n",
+            &format!("{full_dialog}\n  \u{2502} \u{276f}  \u{2502}\n  Shift+Tab:mode  \u{2502}  Ctrl+x:shortcuts\n"),
+            &format!("{full_dialog}\n  Shift+Tab:mode  \u{2502}  Ctrl+c:cancel  \u{2502}  Ctrl+x:shortcuts\n"),
+        ];
+        for screen in negative_screens {
+            assert!(
+                !triggers_trust(screen),
+                "must not trigger trust auto-response on: {screen}"
+            );
+        }
+        assert!(!config.typing_respond.contains_key("y"));
         assert!(config.fatal.is_empty());
-        assert!(config.restore_args.is_empty());
         assert!(!config.no_eol);
     }
 
@@ -614,6 +762,8 @@ mod tests {
         assert!(config.install.bash.is_some());
         assert!(config.install.npm.is_some());
         assert_eq!(config.help, Some("https://opencode.ai/".into()));
+        // No `ready` marker: stdin is enabled at startup. The drain-only footer marker
+        // lives in ts/subcommands.ts.
         assert!(config.ready.is_empty());
         assert!(!config.enter.is_empty());
         assert!(config.fatal.is_empty());

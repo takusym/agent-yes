@@ -23,6 +23,7 @@ import {
   randomHex,
   unpackEnvelope,
 } from "../lab/ui/e2e.js";
+import { getInstalledPackage } from "./versionChecker.ts";
 
 const SUB = "ay-signal-1";
 // MAX_CHUNK is imported from e2e.js; ICE is replaced by STUN + getIceServers (TURN) below.
@@ -37,6 +38,12 @@ const HOST_HEARTBEAT_MS = 20000; // keepalive ping to the rendezvous + silent-dr
 // heartbeat never trips. Re-running the hello on a timer forces the DO to
 // re-register us, self-healing that state. Cheap: one reconnect per few minutes.
 const SIG_REFRESH_MS = 4 * 60_000;
+// Ceiling on the signaling socket reaching OPEN. Reconnect is driven by
+// onclose, so a handshake that stalls without erroring (an edge that accepts
+// and never answers the upgrade, typically right after a network change) would
+// otherwise leave the host outside its room forever. Heartbeat starts in onopen,
+// so it can't catch this.
+const SIG_OPEN_TIMEOUT_MS = 15_000;
 // If building a peer connection fails this many times in a row, the native
 // WebRTC stack (node-datachannel) is wedged — observed after long daemon uptime:
 // signaling stays connected and peer-joins arrive, but every createOffer fails,
@@ -148,6 +155,8 @@ export interface ShareOpts {
    *  this so the caller can refresh its stored link. Leave unset for explicit
    *  webrtc:// URLs, which must NOT be silently rotated. */
   onRotate?: (info: { room: string; link: string; joinLink: string }) => void | Promise<void>;
+  /** Optional RTCPeerConnection constructor (tests inject a stub to avoid native addon loading). */
+  RTCPeerConnection?: any;
 }
 
 // The room+token persist like the serve token, so the share link (and any
@@ -191,15 +200,20 @@ export async function readShareRoom(runtime: ShareRuntime = "ts"): Promise<strin
   return null;
 }
 
+/** A fresh encrypted room url (`webrtc://<room>:e1.<secret>@<sighost>`), not persisted. */
+export function mintShareRoomUrl(sighost = DEFAULT_SIGHOST): string {
+  const room = "r" + randomBytes(6).toString("hex");
+  const s = randomBytes(32).toString("hex");
+  return `webrtc://${room}:${MARKER}${s}@${sighost}`;
+}
+
 export async function loadOrCreateShareRoom(
   sighost = DEFAULT_SIGHOST,
   runtime: ShareRuntime = "ts",
 ): Promise<string> {
   const existing = await readShareRoom(runtime);
   if (existing) return existing;
-  const room = "r" + randomBytes(6).toString("hex");
-  const s = randomBytes(32).toString("hex");
-  const url = `webrtc://${room}:${MARKER}${s}@${sighost}`;
+  const url = mintShareRoomUrl(sighost);
   await mkdir(path.dirname(shareRoomPath(runtime)), { recursive: true });
   await writeFile(shareRoomPath(runtime), url, { mode: 0o600 });
   return url;
@@ -393,10 +407,12 @@ export async function startShare(
   // where the console link above is for a human to watch it.
   const mkJoinLink = () => formatRoomLink(room, S, host);
   let authToken = await deriveAuthToken(S, room, host);
+  // This agent-yes's version, said in the room hello (lab/ui/cf/roomRouting.ts).
+  const ver = getInstalledPackage().version;
   let link = mkLink();
   let joinLink = mkJoinLink();
 
-  const RTCPeerConnection = await importRTC();
+  const RTCPeerConnection = opts.RTCPeerConnection ?? (await importRTC());
 
   // Auto-rotate a rejected persisted room to a fresh one. A signaling 1008 means
   // the room is pinned to a different generation/token (e.g. a pre-E2E room), so
@@ -512,6 +528,11 @@ export async function startShare(
     let lastRecv = Date.now();
     let hb: ReturnType<typeof setInterval> | undefined;
     let refresh: ReturnType<typeof setTimeout> | undefined;
+    const openDeadline = setTimeout(() => {
+      try {
+        ws.close(); // → onclose → the normal reconnect path
+      } catch {}
+    }, SIG_OPEN_TIMEOUT_MS);
     const stopHb = () => {
       if (hb) {
         clearInterval(hb);
@@ -523,8 +544,9 @@ export async function startShare(
       }
     };
     ws.onopen = () => {
+      clearTimeout(openDeadline);
       maybeSlow("signal.open", signalStartedAt, { room, host });
-      ws.send(JSON.stringify({ type: "hello", role: "host", v: 2, token: authToken }));
+      ws.send(JSON.stringify({ type: "hello", role: "host", v: 2, ver, token: authToken }));
       ready = true;
       lastRecv = Date.now();
       // Keepalive + dead-link detection: ping the rendezvous and expect a pong.
@@ -606,8 +628,12 @@ export async function startShare(
       else if (m.type === "peer-leave") closePeer(m.peer);
     };
     ws.onclose = (ev: any) => {
+      clearTimeout(openDeadline);
       stopHb();
       if (closed) return; // shutting down — don't resurrect the rendezvous
+      // Keep onReady alive across failed/timed-out initial handshakes so
+      // startShare() resolves once a retry opens. The caller wraps onReady once.
+      const nextOnReady = ready ? () => {} : onReady;
       // The signaling server pins a room to its first host's authToken+protocol.
       // A 1008 means a different generation already owns this room, so reusing it
       // can never succeed. For a persisted/auto-minted room, rotate to a fresh one
@@ -616,7 +642,7 @@ export async function startShare(
         rotate()
           .then((rotated) => {
             if (rotated) {
-              connectSignaling(() => {});
+              connectSignaling(nextOnReady);
             } else {
               closed = true;
               process.stderr.write(
@@ -634,7 +660,7 @@ export async function startShare(
       }
       // Keep established WebRTC peers; just re-establish the rendezvous so new
       // browsers can still join. Backoff a little to avoid hot-looping.
-      setTimeout(() => connectSignaling(() => {}), ready ? 1000 : 2000);
+      setTimeout(() => connectSignaling(nextOnReady), ready ? 1000 : 2000);
     };
     ws.onerror = () => {};
     return ws;
@@ -894,7 +920,14 @@ export async function startShare(
     }
   }
 
-  await new Promise<void>((resolve) => connectSignaling(resolve));
+  await new Promise<void>((resolve) => {
+    let done = false;
+    connectSignaling(() => {
+      if (done) return;
+      done = true;
+      resolve();
+    });
+  });
   void minted; // (informational) caller decides how to surface the link
 
   // Proactive restart to PREVENT the node-datachannel freeze (~60-90min onset):

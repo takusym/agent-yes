@@ -6,16 +6,23 @@ use crate::idle_waiter::IdleWaiter;
 use crate::log_files::LogWriter;
 use crate::messaging::{send_ctrl_c, send_esc, send_text, MessageContext};
 use crate::pty_spawner::{get_terminal_size, PtyContext};
+use crate::queued_immediate::QueuedImmediate;
 use crate::ready_manager::ReadyManager;
+use crate::subagent_approval::SubagentApproval;
 use crate::utils::sleep_ms;
 use crate::vterm::VTermProxy;
 use anyhow::Result;
 use crossterm::terminal;
 use std::io::Write;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
+
+/// Minimum gap between pattern checks driven by PTY output.
+const PATTERN_CHECK_MIN_GAP: Duration = Duration::from_millis(20);
 
 const HEARTBEAT_INTERVAL_MS: u64 = 50; // Check frequently for Enter timing and patterns
                                        // Min gap between "user is typing" activity-file writes. Small enough that the
@@ -105,6 +112,15 @@ fn decide_stall_action(
 /// total PTY silence means the CLI is wedged. 0 disables — the default,
 /// enabled per-CLI in default.config.yaml only where the ready markers are
 /// trustworthy enough to tell "parked at prompt" from "frozen".
+/// Whether a user keystroke is forwarded to the CLI. Before the first `ready`
+/// match the stdin gate is closed so stray keys don't land in a half-drawn
+/// TUI — but a `needsInput` menu on screen (a login/onboarding picker shown
+/// before any prompt) is the CLI explicitly waiting for the user, so keys must
+/// reach it instead of being dropped until the force-ready timeout.
+fn should_forward_stdin(stdin_ready: bool, auto_yes: bool, menu_on_screen: bool) -> bool {
+    stdin_ready || !auto_yes || menu_on_screen
+}
+
 fn is_wedged(
     wedge_timeout_secs: u64,
     working: bool,
@@ -255,15 +271,24 @@ pub struct AgentContext {
     pub is_fatal: bool,
     pub is_user_abort: bool,
     pub should_restart_without_continue: bool,
+    codex_update_prompt_seen: bool,
+    codex_update_started: bool,
+    codex_update_completed: bool,
+    codex_session_ui_seen: bool,
+    codex_session_summary_seen: bool,
 
     // State managers
     pub stdin_ready: ReadyManager,
     pub stdin_first_ready: ReadyManager,
+    /// A `needsInput` menu is on the rendered screen (see `should_forward_stdin`).
+    menu_on_screen: bool,
     pub next_stdout: ReadyManager,
     pub idle_waiter: IdleWaiter,
 
     // Buffer for pattern matching
     output_buffer: String,
+    queued_immediate: QueuedImmediate,
+    subagent_approval: SubagentApproval,
     vterm: VTermProxy,
     start_time: Instant,
 
@@ -277,6 +302,8 @@ pub struct AgentContext {
     // — heartbeat_check() can call check_patterns() every 50ms for no_eol
     // CLIs, so re-running all regexes on an unchanged screen is wasteful.
     last_checked_screen_hash: Option<u64>,
+    /// When check_patterns last ran from handle_output (see its throttle).
+    last_output_check_at: Option<Instant>,
 
     // typingRespond resend: when the key was sent, on which screen, and how
     // many times it has been resent for that screen (see heartbeat_check).
@@ -307,6 +334,13 @@ pub struct AgentContext {
     // into the typed retry message so the agent knows why it is being nudged.
     auto_retry_reason: Option<&'static str>,
 
+    // Quota wait (cli_config.quota_wait): rides out an account quota cap by
+    // resending the interrupted input on a backoff ladder. See quota_wait.rs.
+    quota: crate::quota_wait::QuotaTracker,
+    // Heads-ups sent to the task's sender: (reply address, line). Kept so the
+    // tests can see them; the real send is a detached `ay send`.
+    quota_notices: Vec<(String, String)>,
+
     // Idle screen scanner - re-checks enter patterns after prolonged idle
     last_idle_scan_at: Option<Instant>,
 
@@ -324,11 +358,25 @@ pub struct AgentContext {
 
     // Stop scanning for codex session ID after first one is found
     codex_session_found: bool,
+    /// Last bytes of the previous PTY chunk, so a session label split across reads still matches.
+    codex_label_overlap: String,
+    /// Persists a captured Codex session id (swapped out in tests).
+    codex_session_store: fn(&str, &str),
+    /// False for noninteractive Codex invocations (`codex exec`, `review`, ...), which
+    /// never show the startup updater: skip all startup-update scanning for them.
+    pub codex_startup_update_eligible: bool,
+    pub codex_restart: Option<crate::codex_restart::Restart>,
+    pub codex_scope: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    pub resumed: Option<crate::codex_restart::Restart>,
+    pub resume_ready: bool,
 
     // True once the session ever switched to the alternate screen buffer.
     // dump_scrollback() reconstructs only the normal buffer, so when this is
     // set the raw log must NOT be replaced by the rendered log on exit.
     used_alt_screen: bool,
+    /// The Codex startup picker was drawn with terminal escapes (inline, no alternate
+    /// screen, e.g. `--no-alt-screen`): evidence of an interactive TUI, unlike a plain echoed transcript.
+    codex_update_ui_styled: bool,
 
     // When false, stdout is not a TTY (or --no-tty was passed): suppress raw
     // PTY passthrough and emit plain rendered text on exit instead.
@@ -402,6 +450,110 @@ pub struct AgentContext {
     // is first ready, then the session stays live. None for every other CLI
     // (they receive the prompt via argv instead). See run_with_fifo.
     initial_input: Option<String>,
+    /// True once the initial prompt/input has been delivered (or none was configured).
+    /// Preserved across hot-upgrade `execve()` so the initial prompt is never re-sent.
+    init_msg_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+
+    // Identity & geometry preserved across hot-upgrade `execve()`.
+    cols: u16,
+    rows: u16,
+    agent_id: Option<String>,
+    started_at_ms: i64,
+    prompt: Option<String>,
+    spawner_id: Option<String>,
+    spawner_pid: Option<u32>,
+    parent_pid: Option<u32>,
+    parent_agent_id: Option<String>,
+    fifo_keepalive_fd: Option<i32>,
+    restored_quota_wait_until_ms: Option<i64>,
+    /// Runtime first-line NDJSON auto-detector for every PTY-launched agent.
+    ndjson_sniffer: crate::stream::detect::NdjsonSniffer,
+    /// Active NDJSON bridge once first-line sniffing promotes this session to stream mode.
+    ndjson_bridge: Option<crate::stream::pty_bridge::NdjsonPtyBridge>,
+
+    /// Bracketed-paste state of the input channel (see paste_scan.rs).
+    paste_scan: crate::paste_scan::PasteScan,
+
+    /// Piped stdin in message mode (pipe_input.rs): fd 0 is a pipe whose text
+    /// goes to the agent as messages, so it is never read as keystrokes. The
+    /// user's keys come from `tty` instead; without one the run is pipe-only.
+    pipe_mode: bool,
+    tty: Option<crate::pipe_input::TtyHandle>,
+
+    /// `AGENT_YES_STDIN=raw` with a piped fd 0: keys that arrive before the
+    /// agent is ready wait here instead of being dropped, so
+    /// `echo y | AGENT_YES_STDIN=raw ay claude` is not lost to a startup race.
+    queue_until_ready: bool,
+    queued_input: Vec<u8>,
+}
+
+/// The most input held back before the agent is ready.
+const QUEUED_INPUT_MAX: usize = 1 << 20;
+
+/// What to write when `data` is forwarded: anything held back earlier comes first, so
+/// raw input is never reordered across the not-ready -> ready transition.
+fn forward_bytes(queued: &mut Vec<u8>, data: &[u8]) -> Vec<u8> {
+    let mut out = std::mem::take(queued);
+    out.extend_from_slice(data);
+    out
+}
+
+/// Is this terminal-input chunk something a person typed? Pure terminal auto-replies
+/// (CPR / DA / DSR and OSC colour answers to the TUI's own periodic queries) are
+/// protocol noise: stamping them would keep an idle session looking active.
+#[cfg(test)]
+fn is_human_input(chunk: &[u8]) -> bool {
+    StdinReplyTracker::default().is_human(chunk)
+}
+
+/// Most bytes of an unfinished reply held back between two stdin reads.
+const MAX_PENDING_REPLY: usize = 128;
+
+/// Classifies consecutive stdin reads as human typing or terminal chatter, carrying a
+/// small bounded prefix when a read ends in the middle of a reply (`ESC[12;` then
+/// `40R`). A bare ESC is never held: it is the Escape key.
+#[derive(Default)]
+struct StdinReplyTracker {
+    pending: Vec<u8>,
+}
+
+impl StdinReplyTracker {
+    /// True when this chunk contains something a person typed.
+    fn is_human(&mut self, chunk: &[u8]) -> bool {
+        let mut data = std::mem::take(&mut self.pending);
+        data.extend_from_slice(chunk);
+        let text = String::from_utf8_lossy(&data);
+        if crate::serve::api::is_terminal_reply(&text) {
+            return false;
+        }
+        if let Some(at) = incomplete_reply_tail(&data) {
+            let head = String::from_utf8_lossy(&data[..at]);
+            if data.len() - at <= MAX_PENDING_REPLY
+                && (head.is_empty() || crate::serve::api::is_terminal_reply(&head))
+            {
+                self.pending = data[at..].to_vec();
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Start of an unfinished CSI (`ESC[` + params) or OSC (`ESC]` without BEL / ST) at the end.
+fn incomplete_reply_tail(b: &[u8]) -> Option<usize> {
+    let at = b.iter().rposition(|&c| c == 0x1b)?;
+    match b.get(at + 1)? {
+        b'[' if b[at + 2..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || matches!(c, b';' | b'?' | b'>')) =>
+        {
+            Some(at)
+        }
+        b']' if !b[at + 2..].contains(&0x07) && !b[at + 2..].windows(2).any(|w| w == b"\x1b\\") => {
+            Some(at)
+        }
+        _ => None,
+    }
 }
 
 impl AgentContext {
@@ -427,11 +579,19 @@ impl AgentContext {
             is_fatal: false,
             is_user_abort: false,
             should_restart_without_continue: false,
+            codex_update_prompt_seen: false,
+            codex_update_started: false,
+            codex_update_completed: false,
+            codex_session_ui_seen: false,
+            codex_session_summary_seen: false,
             stdin_ready: ReadyManager::new(),
             stdin_first_ready: ReadyManager::new(),
+            menu_on_screen: false,
             next_stdout: ReadyManager::new(),
             idle_waiter: IdleWaiter::new(),
             output_buffer: String::new(),
+            queued_immediate: QueuedImmediate::default(),
+            subagent_approval: SubagentApproval::default(),
             vterm: VTermProxy::new(term_rows, term_cols),
             start_time: Instant::now(),
             typing_sent_at: None,
@@ -447,6 +607,8 @@ impl AgentContext {
             auto_retry_started_at: None,
             auto_retry_next_at: None,
             auto_retry_reason: None,
+            quota: crate::quota_wait::QuotaTracker::new(),
+            quota_notices: Vec::new(),
             stall_esc_sent_at: None,
             stall_force_restart: false,
             ctrl_c_times: Vec::new(),
@@ -457,11 +619,20 @@ impl AgentContext {
             cwd,
             stdin_line_buffer: String::new(),
             codex_session_found: false,
+            codex_label_overlap: String::new(),
+            codex_session_store: codex_sessions::store_session,
+            codex_startup_update_eligible: true,
+            codex_restart: None,
+            codex_scope: None,
+            resumed: None,
+            resume_ready: false,
             render_plain,
             non_tty_renderer: crate::non_tty_renderer::NonTtyRenderer::new(),
             last_action_screen_hash: None,
             last_checked_screen_hash: None,
+            last_output_check_at: None,
             used_alt_screen: false,
+            codex_update_ui_styled: false,
             pid,
             title_scanner: crate::title_scanner::TitleScanner::new(),
             latest_title: None,
@@ -477,7 +648,224 @@ impl AgentContext {
             needs_input_checked_at: None,
             scroll_bottom_checked_at: None,
             scroll_bottom_sent_hash: None,
+            init_msg_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                initial_input.is_none(),
+            )),
             initial_input,
+            cols: term_cols,
+            rows: term_rows,
+            agent_id: None,
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
+            prompt: None,
+            spawner_id: None,
+            spawner_pid: None,
+            parent_pid: None,
+            parent_agent_id: None,
+            fifo_keepalive_fd: None,
+            restored_quota_wait_until_ms: None,
+            ndjson_sniffer: crate::stream::detect::NdjsonSniffer::new(),
+            ndjson_bridge: None,
+            paste_scan: crate::paste_scan::PasteScan::default(),
+            pipe_mode: false,
+            tty: None,
+            queue_until_ready: false,
+            queued_input: Vec::new(),
+        }
+    }
+
+    /// Switch to piped-stdin message mode: do not read fd 0; read keystrokes
+    /// from `tty` (the controlling terminal) when there is one.
+    pub fn set_pipe_input(&mut self, tty: Option<crate::pipe_input::TtyHandle>) {
+        self.pipe_mode = true;
+        self.tty = tty;
+    }
+
+    /// Record agent identity metadata so a `SIGUSR2` hot-upgrade can serialize
+    /// it into [`crate::hot_upgrade::HandoffState`].
+    pub fn set_identity(
+        &mut self,
+        agent_id: Option<String>,
+        started_at_ms: i64,
+        prompt: Option<String>,
+        parent_pid: Option<u32>,
+        parent_agent_id: Option<String>,
+    ) {
+        self.agent_id = agent_id;
+        self.started_at_ms = started_at_ms;
+        self.prompt = prompt;
+        self.parent_pid = parent_pid;
+        self.spawner_pid = parent_pid;
+        self.parent_agent_id = parent_agent_id.clone();
+        self.spawner_id = parent_agent_id;
+    }
+
+    /// Restore runtime state, identity, append-mode log writer, and rehydrated
+    /// vterm screen from a [`crate::hot_upgrade::HandoffState`] after `execve()`.
+    pub async fn restore_from_handoff(&mut self, state: &crate::hot_upgrade::HandoffState) {
+        self.agent_id = state.agent_id.clone();
+        self.started_at_ms = state.started_at;
+        self.prompt = state.prompt.clone();
+        self.spawner_id = state.spawner_id.clone();
+        self.spawner_pid = state.spawner_pid;
+        self.parent_pid = state.parent_pid;
+        self.parent_agent_id = state.parent_agent_id.clone();
+        self.cols = state.cols.max(1);
+        self.rows = state.rows.max(1);
+        self.auto_yes_enabled = state.auto_yes;
+        self.verbose = state.verbose;
+        self.render_plain = state.non_tty;
+        self.fifo_keepalive_fd = state.fifo_keepalive_fd;
+        self.restored_quota_wait_until_ms = state.quota_wait_until_ms;
+        self.subagent_approval
+            .restore_last_card(state.last_approval_card.clone());
+
+        self.init_msg_sent
+            .store(state.init_msg_sent, std::sync::atomic::Ordering::Relaxed);
+        if state.init_msg_sent {
+            self.initial_input = None;
+        }
+        if state.is_ready {
+            self.stdin_ready.ready().await;
+            self.stdin_first_ready.ready().await;
+        }
+
+        // Rehydrate vterm at the preserved geometry from the tail of the raw log,
+        // then open the same log file in append mode.
+        self.vterm = VTermProxy::new(self.rows, self.cols);
+        if let Some(ref log_path) = state.log_file {
+            let path = std::path::PathBuf::from(log_path);
+            if let Ok(mut file) = std::fs::File::open(&path) {
+                use std::io::{Read, Seek, SeekFrom};
+                const MAX_REHYDRATE_BYTES: u64 = 256 * 1024;
+                if let Ok(meta) = file.metadata() {
+                    let len = meta.len();
+                    if len > MAX_REHYDRATE_BYTES {
+                        let _ = file.seek(SeekFrom::End(-(MAX_REHYDRATE_BYTES as i64)));
+                    }
+                }
+                let mut buf = Vec::new();
+                if file.read_to_end(&mut buf).is_ok() {
+                    self.vterm.process(&buf);
+                }
+            }
+            self.log_writer = LogWriter::open_append(path);
+        }
+    }
+
+    /// Handle `SIGUSR2` by flushing logs, persisting [`crate::hot_upgrade::HandoffState`],
+    /// clearing `FD_CLOEXEC` on the PTY master fd (and FIFO keepalive fd), and
+    /// replacing the current process in-place via `execve()`.
+    ///
+    /// If `execve()` fails, restores `FD_CLOEXEC`, removes the temporary handoff
+    /// file, and returns so the wrapper continues running undisturbed.
+    #[cfg(unix)]
+    async fn handle_sigusr2_hot_upgrade(
+        &self,
+        pty: &PtyContext,
+        timeout_ms: Option<u64>,
+        fifo_path: Option<&std::path::Path>,
+    ) {
+        let Some(master_fd) = pty.master_raw_fd() else {
+            warn!("SIGUSR2 hot-upgrade ignored: PTY master has no raw fd");
+            return;
+        };
+        let Some(child_pid) = pty.child.process_id() else {
+            warn!("SIGUSR2 hot-upgrade ignored: child has no PID");
+            return;
+        };
+        let exe = match crate::hot_upgrade::resolve_upgrade_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                error!("SIGUSR2 hot-upgrade failed to resolve target exe: {}", e);
+                return;
+            }
+        };
+
+        self.log_writer.flush();
+
+        let quota_wait_until_ms = self
+            .quota
+            .wait
+            .as_ref()
+            .map(|w| w.reset_unix_ms)
+            .or(self.restored_quota_wait_until_ms);
+
+        let state = crate::hot_upgrade::HandoffState {
+            version: crate::hot_upgrade::HANDOFF_STATE_VERSION,
+            agent_id: self.agent_id.clone(),
+            pid: self.pid,
+            wrapper_pid: self.pid,
+            child_pid,
+            spawner_id: self.spawner_id.clone(),
+            spawner_pid: self.spawner_pid,
+            parent_pid: self.parent_pid,
+            parent_agent_id: self.parent_agent_id.clone(),
+            cli: self.cli.clone(),
+            cwd: self.cwd.clone(),
+            prompt: self.prompt.clone(),
+            started_at: self.started_at_ms,
+            log_file: self.raw_log_path(),
+            fifo_file: fifo_path.map(|p| p.to_string_lossy().to_string()),
+            cols: self.cols,
+            rows: self.rows,
+            init_msg_sent: self
+                .init_msg_sent
+                .load(std::sync::atomic::Ordering::Relaxed),
+            is_ready: self.stdin_ready.is_ready().await,
+            last_approval_card: self.subagent_approval.last_card().map(str::to_string),
+            quota_wait_until_ms,
+            auto_yes: self.auto_yes_enabled,
+            idle_exit: timeout_ms,
+            verbose: self.verbose,
+            non_tty: self.render_plain,
+            fifo_keepalive_fd: self.fifo_keepalive_fd,
+        };
+
+        let state_path = match crate::hot_upgrade::write_handoff_state(&state) {
+            Ok(p) => p,
+            Err(e) => {
+                error!("SIGUSR2 hot-upgrade failed to write handoff state: {}", e);
+                return;
+            }
+        };
+
+        if let Err(e) = crate::hot_upgrade::clear_cloexec(master_fd) {
+            error!(
+                "SIGUSR2 hot-upgrade failed to clear FD_CLOEXEC on master_fd {}: {}",
+                master_fd, e
+            );
+            let _ = std::fs::remove_file(&state_path);
+            return;
+        }
+        if let Some(fifo_fd) = self.fifo_keepalive_fd {
+            if let Err(e) = crate::hot_upgrade::clear_cloexec(fifo_fd) {
+                warn!(
+                    "SIGUSR2 hot-upgrade failed to clear FD_CLOEXEC on fifo_fd {}: {}",
+                    fifo_fd, e
+                );
+            }
+        }
+
+        info!(
+            "SIGUSR2: hot-upgrading in-place via {:?} (pid={}, child_pid={}, master_fd={})",
+            exe, self.pid, child_pid, master_fd
+        );
+
+        let err = crate::hot_upgrade::exec_self_handoff(&exe, master_fd, child_pid, &state_path);
+        // exec_self_handoff only returns on error: roll back cleanly and keep running.
+        error!("SIGUSR2 hot-upgrade execve({:?}) failed: {}", exe, err);
+        let _ = crate::hot_upgrade::set_cloexec(master_fd);
+        if let Some(fifo_fd) = self.fifo_keepalive_fd {
+            let _ = crate::hot_upgrade::set_cloexec(fifo_fd);
+        }
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    /// The launch prompt, for the quota wait: a cap hit right after start
+    /// interrupted it, and its envelope names whom to tell.
+    pub fn set_launch_prompt(&mut self, prompt: &str) {
+        if self.cli_config.quota_wait {
+            self.quota.set_initial_prompt(prompt, Instant::now());
         }
     }
 
@@ -492,34 +880,34 @@ impl AgentContext {
     /// On exit, render the full scrollback to `<pid>.log` and remove the raw
     /// byte log (which exists only for live tailing). Returns the rendered log
     /// path when it replaced the raw log, so the caller can repoint the pid
-    /// index at it. No-op (returns None, keeping the raw log) when the session
-    /// used the alternate screen — whose content the scrollback can't
-    /// reconstruct — or when the render is empty.
+    /// index at it. Alternate-screen/empty renders retain a lossless gzip replay.
     pub fn finalize_log(&mut self) -> Option<String> {
-        if self.used_alt_screen {
+        if self.ndjson_bridge.is_some() {
+            self.log_writer.flush();
+            if let Some(raw) = self.log_writer.raw_log_path.as_ref() {
+                let raw_s = raw.to_string_lossy();
+                if let Some(base) = raw_s.strip_suffix(".raw.log") {
+                    let target = format!("{base}.log");
+                    if std::fs::rename(raw, &target).is_ok() {
+                        return Some(target);
+                    }
+                }
+                return Some(raw_s.into_owned());
+            }
             return None;
         }
-        let raw_path = self.log_writer.raw_log_path.clone()?;
-        let raw_str = raw_path.to_string_lossy();
-        let base = raw_str.strip_suffix(".raw.log")?;
-        let rendered_path = std::path::PathBuf::from(format!("{base}.log"));
-
-        let rendered = self.vterm.dump_scrollback();
-        if rendered.trim().is_empty() {
-            return None;
-        }
-
-        // Write the rendered log first; only drop the raw log once it's durable.
-        if let Err(e) = std::fs::write(&rendered_path, rendered.as_bytes()) {
-            warn!("Failed to write rendered log {:?}: {}", rendered_path, e);
-            return None;
-        }
-        if let Err(e) = std::fs::remove_file(&raw_path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                warn!("Failed to remove raw log {:?}: {}", raw_path, e);
+        let rendered = if self.used_alt_screen {
+            self.non_tty_renderer.finalize(&self.vterm)
+        } else {
+            self.vterm.dump_scrollback()
+        };
+        match self.log_writer.finalize(&rendered, self.used_alt_screen) {
+            Ok(path) => Some(path.to_string_lossy().to_string()),
+            Err(e) => {
+                warn!("Failed to archive session log: {}", e);
+                None
             }
         }
-        Some(rendered_path.to_string_lossy().to_string())
     }
 
     /// Run the main agent loop.
@@ -534,18 +922,63 @@ impl AgentContext {
         timeout_ms: Option<u64>,
         idle_action: Option<&str>,
     ) -> Result<i32> {
-        self.run_with_fifo(pty, timeout_ms, idle_action, None).await
+        self.run_with_fifo(pty, timeout_ms, idle_action, None, &mut None)
+            .await
     }
 
-    /// Run with an optional FIFO whose bytes are forwarded into the same
-    /// stdin channel as user input, giving `cy send` a path into the agent.
+    /// Run with optional FIFO input and a terminal reader shared across launches.
     pub async fn run_with_fifo(
         &mut self,
         pty: &mut PtyContext,
         timeout_ms: Option<u64>,
         idle_action: Option<&str>,
         fifo_path: Option<std::path::PathBuf>,
+        keyboard: &mut Option<mpsc::Receiver<Vec<u8>>>,
     ) -> Result<i32> {
+        // Start the vterm where the real cursor is, so the child's first
+        // cursor query gets a true answer (see VTermProxy::seed_cursor). Asked
+        // here: after everything the wrapper prints at startup, and before the
+        // stdin reader below exists to swallow the terminal's reply. Keys that
+        // arrive while waiting are kept in `early_input` and forwarded below.
+        // Unix only: it reads the terminal through termios.
+        // shortcut: first spawn only, as a restart's old stdin reader may still be blocked in read() and race the reply; re-ask per spawn if restarts misdraw.
+        #[cfg(unix)]
+        let early_input = {
+            static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            // The terminal is fd 0, or, when fd 0 is a pipe of messages, the
+            // controlling terminal opened for keystrokes (pipe_input.rs): the
+            // reply must come back through the handle the key reader will use.
+            let query_fd: Option<std::os::fd::RawFd> = if self.pipe_mode {
+                use std::os::fd::AsRawFd;
+                self.tty.as_ref().map(|t| t.as_raw_fd())
+            } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(query_fd) = query_fd.filter(|_| {
+                !self.render_plain
+                    && std::io::IsTerminal::is_terminal(&std::io::stdout())
+                    && !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            }) {
+                let (pos, keys) = crate::cursor_query::query(
+                    query_fd,
+                    &mut std::io::stdout(),
+                    // crossterm's wait: long enough for a reply over a slow
+                    // SSH/VPN link, which would otherwise reach the child late.
+                    Duration::from_secs(2),
+                );
+                if let Some(pos) = pos {
+                    self.vterm.seed_cursor(pos);
+                }
+                crate::cursor_query::chunks(&keys)
+            } else {
+                Vec::new()
+            }
+        };
+        #[cfg(not(unix))]
+        let early_input: Vec<Vec<u8>> = Vec::new();
+
         let writer = pty.get_writer();
 
         // Shell "typed" prompt: once the shell prompt is first ready, type the
@@ -554,19 +987,26 @@ impl AgentContext {
         // without `-c`'s run-and-exit, so you can e.g. `ay bash 'claude'` and
         // then keep launching things inside the same shell. Runs in its own
         // task so it never blocks the main loop; writes exactly once.
-        if let Some(input) = self.initial_input.clone() {
-            let writer = writer.clone();
-            let mut first_ready = self.stdin_first_ready.clone();
-            tokio::spawn(async move {
-                first_ready.wait().await;
-                // Small settle so the command lands at the prompt, not mid-banner.
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                if let Ok(mut w) = writer.lock() {
-                    let _ = w.write_all(input.as_bytes());
-                    let _ = w.write_all(b"\r");
-                    let _ = w.flush();
-                }
-            });
+        if !self
+            .init_msg_sent
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(input) = self.initial_input.clone() {
+                let writer = writer.clone();
+                let mut first_ready = self.stdin_first_ready.clone();
+                let init_sent = self.init_msg_sent.clone();
+                tokio::spawn(async move {
+                    first_ready.wait().await;
+                    // Small settle so the command lands at the prompt, not mid-banner.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    if let Ok(mut w) = writer.lock() {
+                        let _ = w.write_all(input.as_bytes());
+                        let _ = w.write_all(b"\r");
+                        let _ = w.flush();
+                        init_sent.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
         }
 
         // Create message context
@@ -586,69 +1026,170 @@ impl AgentContext {
         let stdout_handle = tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
             let mut stdout = tokio::io::stdout();
-            while let Some(data) = stdout_rx.recv().await {
+            while let Some(first) = stdout_rx.recv().await {
+                // Coalesce everything already queued into one write + one
+                // flush: on a slow consumer (busy Windows console) a
+                // per-chunk flush syscall is what let the backlog grow
+                // until the channel filled and output was dropped.
+                let mut batch = first;
+                while batch.len() < 256 * 1024 {
+                    match stdout_rx.try_recv() {
+                        Ok(more) => batch.push_str(&more),
+                        Err(_) => break,
+                    }
+                }
                 // Best-effort write — if stdout is broken, just stop
-                if stdout.write_all(data.as_bytes()).await.is_err() {
+                if stdout.write_all(batch.as_bytes()).await.is_err() {
                     break;
                 }
                 let _ = stdout.flush().await;
             }
         });
 
-        // Channel for stdin data — both the user's stdin AND the FIFO reader
-        // converge here, so /auto detection, Ctrl+C handling, and PTY forwarding
-        // work the same regardless of input origin.
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(100);
+        // One reader for the wrapper lifetime. Cancelling a pending Tokio
+        // stdin read on each respawn can steal the next iteration's first key.
+        // Keep the FIFO separate so IPC and pasted records cannot restart us.
+        let mut keys = crate::codex_restart::Keys::default();
+        let local_codex = crate::cli::is_codex_family(&self.cli)
+            && (std::io::IsTerminal::is_terminal(&std::io::stdin())
+                || (self.pipe_mode && self.tty.is_some()));
+        self.queue_until_ready = !self.pipe_mode && crate::pipe_input::raw_pipe_requested();
+        let keyboard = keyboard.get_or_insert_with(|| {
+            let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(100);
+            // Keys typed while the cursor query above waited go first, as typed.
+            // The channel is empty and holds 100: only some 50 Ctrl+C/Ctrl+Y
+            // presses during the wait could overflow it.
+            for chunk in early_input {
+                let _ = stdin_tx.try_send(chunk);
+            }
 
-        // Spawn stdin reader task
-        let stdin_handle = tokio::spawn({
-            let stdin_tx = stdin_tx.clone();
-            async move {
-                // Only a human attached to a terminal "types"; a piped/headless
-                // run's stdin is the fed prompt, not interactive input, so don't
-                // let it light the typing badge. FIFO/`ay send` input arrives on
-                // a different reader and is never stamped here.
-                let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-                let my_pid = std::process::id();
-                let mut last_touch: Option<Instant> = None;
-                let mut stdin = tokio::io::stdin();
-                let mut buf = [0u8; 1024];
-                loop {
-                    match stdin.read(&mut buf).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if is_tty {
-                                // Throttle: the first keystroke after a pause
-                                // stamps immediately (badge lights at once); a
-                                // fast burst coalesces to one write per window.
-                                let now = Instant::now();
-                                let due = last_touch.is_none_or(|t| {
-                                    now.duration_since(t)
-                                        >= Duration::from_millis(STDIN_ACTIVITY_THROTTLE_MS)
-                                });
-                                if due {
-                                    crate::fifo::touch_stdin_activity(my_pid);
-                                    last_touch = Some(now);
+            if self.pipe_mode {
+                // Keystrokes from the controlling terminal, when fd 0 is a pipe that
+                // carries messages instead (pipe_input.rs). Same channel as fd 0 would
+                // feed, so Ctrl+C, Ctrl+Y, /auto and the typing badge work as usual.
+                // Stays alive with `keyboard` across respawns; exits when `stdin_rx` drops.
+                #[cfg(unix)]
+                if let Some(tty) = self.tty.clone() {
+                    let my_pid = std::process::id();
+                    let mut last_touch: Option<Instant> = None;
+                    let input_stop = Arc::new(AtomicBool::new(false));
+                    let mut reply_tracker = StdinReplyTracker::default();
+                    crate::pipe_input::spawn_tty_reader(
+                        tty,
+                        stdin_tx.clone(),
+                        input_stop,
+                        move |chunk: &[u8]| {
+                            // Terminal auto-replies (CPR/DA/OSC colours) are not typing.
+                            if !reply_tracker.is_human(chunk) {
+                                return;
+                            }
+                            let now = Instant::now();
+                            let due = last_touch.is_none_or(|t| {
+                                now.duration_since(t)
+                                    >= Duration::from_millis(STDIN_ACTIVITY_THROTTLE_MS)
+                            });
+                            if due {
+                                crate::fifo::touch_stdin_activity(my_pid);
+                                last_touch = Some(now);
+                            }
+                        },
+                    );
+                }
+            } else {
+                // Spawn stdin reader task (not in message mode: fd 0 is the pipe).
+                tokio::spawn({
+                    let stdin_tx = stdin_tx.clone();
+                    async move {
+                        // Only a human attached to a terminal "types"; a piped/headless
+                        // run's stdin is the fed prompt, not interactive input, so don't
+                        // let it light the typing badge. FIFO/`ay send` input arrives on
+                        // a different reader and is never stamped here.
+                        let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+                        let my_pid = std::process::id();
+                        let mut last_touch: Option<Instant> = None;
+                        let mut reply_tracker = StdinReplyTracker::default();
+                        let mut stdin = tokio::io::stdin();
+                        let mut buf = [0u8; 1024];
+                        loop {
+                            match stdin.read(&mut buf).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if is_tty && reply_tracker.is_human(&buf[..n]) {
+                                        // Throttle: the first keystroke after a pause
+                                        // stamps immediately (badge lights at once); a
+                                        // fast burst coalesces to one write per window.
+                                        let now = Instant::now();
+                                        let due = last_touch.is_none_or(|t| {
+                                            now.duration_since(t)
+                                                >= Duration::from_millis(STDIN_ACTIVITY_THROTTLE_MS)
+                                        });
+                                        if due {
+                                            crate::fifo::touch_stdin_activity(my_pid);
+                                            last_touch = Some(now);
+                                        }
+                                    }
+                                    if stdin_tx.send(buf[..n].to_vec()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("stdin read error: {}", e);
+                                    break;
                                 }
                             }
-                            if stdin_tx.send(buf[..n].to_vec()).await.is_err() {
-                                break;
+                        }
+                    }
+                });
+            }
+
+            stdin_rx
+        });
+        let (stdin_tx, mut fifo_rx) = mpsc::channel::<Vec<u8>>(100);
+        // Spawn FIFO reader thread (if a FIFO was created for this agent).
+        // Both readers share the handler below, so /auto
+        // detection, Ctrl+C handling, and stdin_ready gating apply identically.
+        let fifo_handle: Option<std::thread::JoinHandle<()>> = if let Some(ref path) = fifo_path {
+            #[cfg(unix)]
+            {
+                if let Some(fd) = self.fifo_keepalive_fd {
+                    match crate::fifo::spawn_fifo_reader_from_fd(fd, path.clone(), stdin_tx.clone())
+                    {
+                        Ok(h) => Some(h),
+                        Err(e) => {
+                            warn!(
+                                "Failed to adopt FIFO fd {} at {:?}: {} — reopening",
+                                fd, path, e
+                            );
+                            self.fifo_keepalive_fd = None;
+                            match crate::fifo::spawn_fifo_reader_with_fd(
+                                path.clone(),
+                                stdin_tx.clone(),
+                            ) {
+                                Ok((h, new_fd)) => {
+                                    self.fifo_keepalive_fd = Some(new_fd);
+                                    Some(h)
+                                }
+                                Err(e2) => {
+                                    warn!("Failed to open FIFO for reading at {:?}: {}", path, e2);
+                                    None
+                                }
                             }
                         }
+                    }
+                } else {
+                    match crate::fifo::spawn_fifo_reader_with_fd(path.clone(), stdin_tx.clone()) {
+                        Ok((h, fd)) => {
+                            self.fifo_keepalive_fd = Some(fd);
+                            Some(h)
+                        }
                         Err(e) => {
-                            error!("stdin read error: {}", e);
-                            break;
+                            warn!("Failed to open FIFO for reading at {:?}: {}", path, e);
+                            None
                         }
                     }
                 }
             }
-        });
-
-        // Spawn FIFO reader thread (if a FIFO was created for this agent).
-        // Forwards into the same stdin_tx as user keystrokes, so /auto
-        // detection, Ctrl+C handling, and stdin_ready gating apply identically.
-        let fifo_handle: Option<std::thread::JoinHandle<()>> = if let Some(ref path) = fifo_path {
-            #[cfg(any(unix, windows))]
+            #[cfg(windows)]
             {
                 match crate::fifo::spawn_fifo_reader(path.clone(), stdin_tx.clone()) {
                     Ok(h) => Some(h),
@@ -682,7 +1223,11 @@ impl AgentContext {
         #[cfg(windows)]
         let saved_console_in_mode = crate::pty_spawner::enable_vt_input();
         // Set terminal to raw mode for proper signal handling.
-        let _raw_mode = terminal::enable_raw_mode();
+        // Not for a pipe-only run (piped stdin, no terminal to read keys from):
+        // raw mode would reach for /dev/tty, and from a background job that
+        // stops the whole job.
+        let raw_mode_on = !(self.pipe_mode && self.tty.is_none());
+        let _raw_mode = raw_mode_on.then(terminal::enable_raw_mode);
 
         // Watch channel for terminal resize events (SIGWINCH → child PTY).
         // watch semantics: sender never blocks, receiver always sees the latest value.
@@ -814,11 +1359,91 @@ impl AgentContext {
             })
         };
 
+        // SIGTERM (`kill <pid>`, `ay kill`): stop like Ctrl-C does — forward it to
+        // the child, leave the loop so the terminal is restored below, exit 143.
+        // Without a handler the default action ends this process with the
+        // terminal still raw; the bun launcher used to catch it, but it now
+        // execs into this binary and is gone.
+        #[cfg(unix)]
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|e| warn!("Failed to register SIGTERM handler: {}", e))
+            .ok();
+
+        // SIGUSR2: zero-downtime PTY hot-upgrade via in-place `execve()`.
+        // Serializes HandoffState, clears FD_CLOEXEC on master_fd (and FIFO
+        // keepalive fd), skips exit teardown, and replaces the process image.
+        #[cfg(unix)]
+        let mut sigusr2 =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
+                .map_err(|e| warn!("Failed to register SIGUSR2 handler: {}", e))
+                .ok();
+
         loop {
+            // Raw-mode input held back before readiness is bounded: while it is full,
+            // stop reading the keyboard (the channel applies backpressure) instead of
+            // silently dropping what arrives.
+            let queue_full = self.queue_until_ready && self.queued_input.len() >= QUEUED_INPUT_MAX;
             tokio::select! {
+                // SIGUSR2: in-place hot-upgrade
+                Some(()) = async {
+                    #[cfg(unix)]
+                    { match sigusr2.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } }
+                    #[cfg(not(unix))]
+                    { std::future::pending::<Option<()>>().await }
+                } => {
+                    #[cfg(unix)]
+                    {
+                        self.handle_sigusr2_hot_upgrade(
+                            pty,
+                            timeout_ms,
+                            fifo_path.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+
+                // SIGTERM to this process
+                Some(()) = async {
+                    #[cfg(unix)]
+                    { match sigterm.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } }
+                    #[cfg(not(unix))]
+                    { std::future::pending::<Option<()>>().await }
+                } => {
+                    info!("SIGTERM: stopping the agent");
+                    pty.terminate();
+                    // Brief grace for the child to exit on its own; the process
+                    // group is reaped right after the run loop either way.
+                    for _ in 0..10 {
+                        if matches!(pty.try_wait(), Ok(Some(_))) { break; }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    // An abort, not a crash: --robust must not restart the CLI.
+                    self.is_user_abort = true;
+                    exit_code = 143;
+                    break;
+                }
+
                 // Heartbeat for pattern detection
                 _ = heartbeat.tick() => {
                     self.heartbeat_check(&mut msg_ctx).await?;
+
+                    // Input held back before the agent was ready goes in now.
+                    if !self.queued_input.is_empty()
+                        && should_forward_stdin(
+                            self.stdin_ready.is_ready().await,
+                            self.auto_yes_enabled,
+                            self.menu_on_screen,
+                        )
+                    {
+                        let held = std::mem::take(&mut self.queued_input);
+                        {
+                            let mut w = writer.lock().map_err(|e| anyhow::anyhow!("Lock: {}", e))?;
+                            w.write_all(&held)?;
+                            w.flush()?;
+                        }
+                        self.idle_waiter.ping();
+                        self.mark_stdin_sent();
+                    }
 
                     // No-output watchdog escalated: Esc didn't unstick a stalled
                     // stream. Exit non-zero (not fatal/abort) so a --robust parent
@@ -843,6 +1468,8 @@ impl AgentContext {
                 // Terminal resize: propagate SIGWINCH to child PTY
                 Ok(()) = resize_rx.changed() => {
                     let (cols, rows) = *resize_rx.borrow_and_update();
+                    self.cols = cols;
+                    self.rows = rows;
                     debug!("SIGWINCH: resizing PTY to {}x{}", cols, rows);
                     if let Err(e) = pty.resize(cols, rows) {
                         warn!("PTY resize to {}x{} failed: {}", cols, rows, e);
@@ -852,9 +1479,95 @@ impl AgentContext {
                 }
 
                 // Stdin data
-                Some(data) = stdin_rx.recv() => {
+                Some((data, local)) = async {
+                    tokio::select! {
+                        Some(data) = keyboard.recv(), if !queue_full => Some((data, true)),
+                        Some(data) = fifo_rx.recv() => Some((data, false)),
+                        else => None,
+                    }
+                } => {
+                    if let Some(ref mut bridge) = self.ndjson_bridge {
+                        if local {
+                            crate::fifo::touch_stdin_activity(self.pid);
+                        }
+                        let effect = if local {
+                            bridge.handle_local_bytes(&data)
+                        } else {
+                            bridge.handle_fifo_bytes(&data)
+                        };
+                        match effect {
+                            crate::stream::pty_bridge::BridgeInputEffect::Write {
+                                pty_bytes,
+                                display_ansi,
+                            } => {
+                                if let Some(ansi) = display_ansi {
+                                    let _ = stdout_tx.try_send(ansi);
+                                }
+                                if let Some(bytes) = pty_bytes {
+                                    let mut w = writer.lock().map_err(|e| anyhow::anyhow!("Lock: {}", e))?;
+                                    w.write_all(&bytes)?;
+                                    w.flush()?;
+                                    self.idle_waiter.ping();
+                                    self.mark_stdin_sent();
+                                }
+                            }
+                            crate::stream::pty_bridge::BridgeInputEffect::Interrupt {
+                                pty_bytes,
+                                display_ansi,
+                            } => {
+                                if let Some(ansi) = display_ansi {
+                                    let _ = stdout_tx.try_send(ansi);
+                                }
+                                if let Some(bytes) = pty_bytes {
+                                    let mut w = writer.lock().map_err(|e| anyhow::anyhow!("Lock: {}", e))?;
+                                    w.write_all(&bytes)?;
+                                    w.flush()?;
+                                } else {
+                                    send_ctrl_c(&writer)?;
+                                }
+                                self.idle_waiter.ping();
+                            }
+                            crate::stream::pty_bridge::BridgeInputEffect::Exit { display_ansi } => {
+                                if let Some(ansi) = display_ansi {
+                                    let _ = stdout_tx.try_send(ansi);
+                                }
+                                self.is_user_abort = true;
+                                send_ctrl_c(&writer)?;
+                                exit_code = 130;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    let data = if local && local_codex {
+                        match keys.feed(&data) {
+                            Some(bytes) if bytes.is_empty() => continue,
+                            Some(bytes) => bytes,
+                            None => {
+                                self.stdin_line_buffer.clear();
+                                if self.codex_restart.is_some() { continue; }
+                                let request = self.codex_scope.as_ref().and_then(|(home, original)| crate::codex_restart::Restart::start(home, original).ok());
+                                let Some(request) = request else {
+                                    eprintln!("\r\nay: /restart cancelled. Check the original CODEX_HOME and restart log permissions. Codex is still running.\r");
+                                    continue;
+                                };
+                                self.codex_restart = Some(request);
+                                eprintln!("\r\nay: /restart requested. Waiting for Codex to report its thread UUID.\r");
+                                let mut w = writer.lock().map_err(|e| anyhow::anyhow!("Lock: {}", e))?;
+                                w.write_all(b"/quit\r")?;
+                                w.flush()?;
+                                continue;
+                            }
+                        }
+                    } else { data };
+
+                    // Keys count as controls only OUTSIDE a bracketed paste: an
+                    // `ay send` message arrives as one paste, and a 0x03, a 0x19
+                    // or a `/auto` line inside it is message content (see
+                    // paste_scan.rs).
+                    let scan = self.paste_scan.scan(&data);
                     // Check for Ctrl+C
-                    if data.contains(&0x03) {
+                    if scan.ctrl_c > 0 {
                         // Only abort if stdin not ready (still loading)
                         if !self.stdin_ready.is_ready().await {
                             info!("User aborted: SIGINT");
@@ -870,7 +1583,7 @@ impl AgentContext {
                             // can arrive coalesced in a single read, and one
                             // timestamp per chunk would never reach the threshold.
                             let now = Instant::now();
-                            let presses = data.iter().filter(|&&b| b == 0x03).count().max(1);
+                            let presses = scan.ctrl_c.max(1);
                             for _ in 0..presses {
                                 self.ctrl_c_times.push(now);
                             }
@@ -916,13 +1629,16 @@ impl AgentContext {
                         }
                     }
                     // Check for Ctrl+Y (toggle auto-yes)
-                    else if data.contains(&0x19) {
+                    else if scan.ctrl_y {
                         self.toggle_auto_yes().await;
                     }
                     // Text input: accumulate line buffer for /auto detection
-                    else if let Ok(text) = String::from_utf8(data.clone()) {
-                        self.stdin_line_buffer.push_str(&text);
-                        let has_enter = text.contains('\r') || text.contains('\n');
+                    else if let Ok(_text) = String::from_utf8(data.clone()) {
+                        // Only what was typed counts toward a `/auto` line; a
+                        // pasted message is forwarded but never parsed.
+                        let typed = String::from_utf8_lossy(&scan.outside).into_owned();
+                        self.stdin_line_buffer.push_str(&typed);
+                        let has_enter = typed.contains('\r') || typed.contains('\n');
                         let is_auto_cmd = has_enter && self.stdin_line_buffer.trim() == "/auto";
                         if has_enter {
                             self.stdin_line_buffer.clear();
@@ -938,14 +1654,27 @@ impl AgentContext {
                         }
 
                         // Forward to PTY if ready
-                        if self.stdin_ready.is_ready().await || !self.auto_yes_enabled {
+                        if should_forward_stdin(
+                            self.stdin_ready.is_ready().await,
+                            self.auto_yes_enabled,
+                            self.menu_on_screen,
+                        ) {
                             {
+                                // Held-back raw input goes first: arrival order is kept.
+                                let out = forward_bytes(&mut self.queued_input, &data);
                                 let mut w = writer.lock().map_err(|e| anyhow::anyhow!("Lock: {}", e))?;
-                                w.write_all(&data)?;
+                                w.write_all(&out)?;
                                 w.flush()?;
+                            }
+                            if self.cli_config.quota_wait {
+                                self.quota.on_input(&data, Instant::now());
                             }
                             self.idle_waiter.ping();
                             self.mark_stdin_sent();
+                        } else if self.queue_until_ready {
+                            // Never discarded: once the queue reaches its cap the keyboard
+                            // arm stops reading (`queue_full`), so at most this one chunk overshoots.
+                            self.queued_input.extend_from_slice(&data);
                         }
                     }
                 }
@@ -953,9 +1682,30 @@ impl AgentContext {
                 // Process-exit/liveness housekeeping. PTY output itself has an
                 // event-driven arm below, so it no longer waits for this tick.
                 _ = sleep_ms(10) => {
+                    if self.codex_restart.as_ref().is_some_and(|r| r.requested.elapsed() > Duration::from_secs(15)) {
+                        if let Some(mut request) = self.codex_restart.take() {
+                            let _ = request.event("cancelled");
+                            eprintln!("\ray: Codex did not exit. Restart cancelled. Clear the input and retry /restart.\r");
+                        }
+                    }
                     // Check if process has exited
                     if let Ok(Some(status)) = pty.try_wait() {
                         let code = status.exit_code() as i32;
+                        if status.success()
+                            && crate::cli::is_codex_family(&self.cli)
+                            && self.codex_restart.is_none()
+                        {
+                            // The process can exit before the PTY reader publishes
+                            // its final bytes. Drain to EOF or a short deadline if
+                            // another process inherited the slave.
+                            let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                                while let Some(output) = pty.recv_output().await {
+                                    self.record_output(&output, &stdout_tx).await;
+                                }
+                            })
+                            .await;
+                            self.codex_update_completed = self.detect_codex_startup_update();
+                        }
                         if self.is_user_abort {
                             exit_code = 130;
                         } else {
@@ -1015,8 +1765,64 @@ impl AgentContext {
             }
         }
 
+        // The exit status and the final bytes arrive on different threads.
+        // Bound the drain in case a descendant inherited the PTY.
+        if self.codex_restart.is_some() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                while let Some(chunk) = pty.recv_output().await {
+                    self.codex_restart.as_mut().unwrap().observe(&chunk);
+                    self.log_writer.write(&chunk);
+                    let _ = stdout_tx.send(chunk).await;
+                }
+            })
+            .await;
+        }
+        // Flush any buffered first-line sniff bytes or active NDJSON bridge state.
+        if let Some(decision) = self.ndjson_sniffer.flush_pending() {
+            match decision {
+                crate::stream::detect::SniffDecision::Ndjson(buf) => {
+                    let bridge = self.ndjson_bridge.get_or_insert_with(|| {
+                        crate::stream::pty_bridge::NdjsonPtyBridge::start(
+                            self.pid,
+                            &self.cli,
+                            &self.cwd,
+                            self.log_writer.raw_log_path.as_ref(),
+                            self.render_plain,
+                        )
+                    });
+                    if let Some(disp) = bridge.feed_output(&buf, &self.log_writer) {
+                        if self.render_plain {
+                            let mut out = std::io::stdout();
+                            let _ = out.write_all(disp.as_bytes());
+                            let _ = out.flush();
+                        } else {
+                            let _ = stdout_tx.send(disp).await;
+                        }
+                    }
+                }
+                crate::stream::detect::SniffDecision::Passthrough(buf) => {
+                    if !self.render_plain {
+                        let _ = stdout_tx.send(buf).await;
+                    }
+                }
+                crate::stream::detect::SniffDecision::Pending => {}
+            }
+        }
+        if let Some(ref mut bridge) = self.ndjson_bridge {
+            if let Some(disp) = bridge.finish(&self.log_writer) {
+                if self.render_plain {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(disp.as_bytes());
+                    let _ = out.flush();
+                } else {
+                    let _ = stdout_tx.send(disp).await;
+                }
+            }
+        }
         // Restore terminal mode
-        let _ = terminal::disable_raw_mode();
+        if raw_mode_on {
+            let _ = terminal::disable_raw_mode();
+        }
         // disable_raw_mode only ORs crossterm's own bits back — put the input
         // mode back exactly as we found it (clears VT input if we enabled it).
         #[cfg(windows)]
@@ -1024,8 +1830,7 @@ impl AgentContext {
             crate::pty_spawner::restore_console_input_mode(mode);
         }
 
-        // Cancel stdin reader and stdout writer
-        stdin_handle.abort();
+        // The keyboard reader stays with the wrapper across respawns.
         // FIFO reader thread will exit on its own when the channel closes
         // (we already dropped our extra sender clone). Just join briefly.
         if let Some(h) = fifo_handle {
@@ -1042,7 +1847,7 @@ impl AgentContext {
         // the final rendered screen now as clean plain text. Writing here
         // (after the raw stdout writer has drained) keeps it from interleaving
         // with anything else.
-        if self.render_plain {
+        if self.render_plain && self.ndjson_bridge.is_none() {
             let rendered = self.non_tty_renderer.finalize(&self.vterm);
             if !rendered.is_empty() {
                 use std::io::Write as _;
@@ -1054,19 +1859,20 @@ impl AgentContext {
 
         // Print final newline
         if self.is_user_abort {
-            eprintln!("\r\nUser aborted: SIGINT\r");
+            let signal = if exit_code == 143 {
+                "SIGTERM"
+            } else {
+                "SIGINT"
+            };
+            eprintln!("\r\nUser aborted: {signal}\r");
         }
 
         Ok(exit_code)
     }
 
-    /// Handle PTY output
-    async fn handle_output(
-        &mut self,
-        output: &str,
-        msg_ctx: &mut MessageContext,
-        stdout_tx: &mpsc::Sender<String>,
-    ) -> Result<()> {
+    /// Record PTY output even after exit, when it is too late to reply to queries.
+    /// Returns `false` if the chunk was consumed by the NDJSON sniffer/bridge.
+    async fn record_output(&mut self, output: &str, stdout_tx: &mpsc::Sender<String>) -> bool {
         // Liveness: any PTY byte (even pure ANSI/cursor) proves the agent is
         // alive, so stamp the output time first. This is drain time, not arrival
         // time — output queued just before a stdin poke gets stamped as "after"
@@ -1075,6 +1881,44 @@ impl AgentContext {
         // wolf), which is the intended conservative behaviour. See
         // check_responsiveness.
         self.last_output_at = Instant::now();
+
+        // Runtime first-line NDJSON auto-detection for EVERY agent.
+        // Zero overhead once locked into Passthrough (first non-whitespace byte != '{').
+        let output_owned: String;
+        let output: &str = match self.ndjson_sniffer.push(output) {
+            crate::stream::detect::SniffDecision::Pending => return false,
+            crate::stream::detect::SniffDecision::Ndjson(chunk) => {
+                let first_time = self.ndjson_bridge.is_none();
+                let bridge = self.ndjson_bridge.get_or_insert_with(|| {
+                    crate::stream::pty_bridge::NdjsonPtyBridge::start(
+                        self.pid,
+                        &self.cli,
+                        &self.cwd,
+                        self.log_writer.raw_log_path.as_ref(),
+                        self.render_plain,
+                    )
+                });
+                if first_time {
+                    self.stdin_ready.ready().await;
+                    self.stdin_first_ready.ready().await;
+                }
+                if let Some(display) = bridge.feed_output(&chunk, &self.log_writer) {
+                    if self.render_plain {
+                        let mut out = std::io::stdout();
+                        let _ = out.write_all(display.as_bytes());
+                        let _ = out.flush();
+                    } else {
+                        let _ = stdout_tx.try_send(display);
+                    }
+                }
+                self.idle_waiter.ping();
+                return false;
+            }
+            crate::stream::detect::SniffDecision::Passthrough(chunk) => {
+                output_owned = chunk;
+                &output_owned
+            }
+        };
 
         // Track the child's terminal title (OSC 0/2) — the flush to the pid
         // store is throttled separately in maybe_flush_title().
@@ -1092,29 +1936,46 @@ impl AgentContext {
         // If the channel is full (~10MB buffered), drop the output —
         // agent operation is more important than display completeness.
         if !self.render_plain {
-            match stdout_tx.try_send(output.to_string()) {
-                Ok(_) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.stdout_drop_count += 1;
-                    // Warn on first drop, then every 100 drops to avoid log spam
-                    if self.stdout_drop_count == 1 || self.stdout_drop_count % 100 == 0 {
-                        warn!(
-                            "stdout channel full, dropped output ({} total drops)",
-                            self.stdout_drop_count
-                        );
+            let relay = crate::terminal_relay::for_terminal(output);
+            if relay.is_empty() {
+                // Nothing the real terminal needs (an empty sync frame, or a
+                // cursor query the vterm already answers).
+            } else {
+                match stdout_tx.try_send(relay.into_owned()) {
+                    Ok(_) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        self.stdout_drop_count += 1;
+                        // Warn on first drop, then every 100 drops to avoid log spam
+                        if self.stdout_drop_count == 1 || self.stdout_drop_count % 100 == 0 {
+                            // debug, not warn: this is display backpressure, and a
+                            // log line here lands in the very terminal that is
+                            // too slow to drain, garbling the TUI further.
+                            debug!(
+                                "stdout channel full, dropped output ({} total drops)",
+                                self.stdout_drop_count
+                            );
+                        }
                     }
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    // Channel closed, receiver gone — nothing to do
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        // Channel closed, receiver gone — nothing to do
+                    }
                 }
             }
         }
 
-        // Write to raw log file
-        if let Some(end_offset) = self.log_writer.write(output) {
-            crate::live_output::publish(std::process::id(), end_offset, output.as_bytes());
+        // Write to raw log file — except a chunk that is only terminal queries
+        // (an idle Claude polls ESC[?6n ~5x/s). It draws nothing, and the vterm
+        // below still answers it, but logging it bumps the log mtime that serve
+        // and `ay ls` read as "last active". See vterm::is_query_only.
+        if !crate::vterm::is_query_only(output.as_bytes()) {
+            if let Some(end_offset) = self.log_writer.write(output) {
+                crate::live_output::publish(std::process::id(), end_offset, output.as_bytes());
+            }
         }
 
+        if let Some(r) = &mut self.codex_restart {
+            r.observe(output);
+        }
         // Update buffers
         self.output_buffer.push_str(output);
 
@@ -1122,13 +1983,153 @@ impl AgentContext {
         self.vterm.process(output.as_bytes());
         // Latch alt-screen usage so finalize_log knows whether the rendered
         // scrollback can safely stand in for the raw byte log.
-        self.used_alt_screen |= self.vterm.alternate_screen();
+        self.used_alt_screen |= self.vterm.used_alt_screen();
 
         // In plain (non-TTY) mode, let the renderer observe the screen so it
         // can capture alt-screen contents before the agent restores the
         // normal screen on exit.
-        if self.render_plain {
-            self.non_tty_renderer.observe(&self.vterm);
+        self.non_tty_renderer.observe(&self.vterm);
+
+        if crate::cli::is_codex_family(&self.cli)
+            && self.codex_startup_update_eligible
+            && !self.codex_session_ui_seen
+        {
+            let screen = self.vterm.contents();
+            // The startup picker runs before Codex starts a thread. An update
+            // requested from an already-running thread must not replay argv.
+            self.codex_session_ui_seen = screen.contains("⏎ send")
+                || screen.contains("? for shortcuts")
+                || screen.contains("esc to interrupt");
+            if !self.codex_session_ui_seen && !self.codex_update_prompt_seen {
+                let picker_on_screen =
+                    screen.contains("Update available") && screen.contains("Update now");
+                // The picker and alternate-screen teardown can arrive in the same
+                // PTY read, clearing vterm before we inspect it.
+                let picker_in_buffer = !picker_on_screen
+                    && (output.contains("\x1b[?1049l")
+                        || output.contains("\x1b[?1047l")
+                        || output.contains("\x1b[?47l")
+                        || self.output_buffer.contains("Update now"))
+                    && {
+                        let plain = strip_ansi_escapes::strip_str(&self.output_buffer);
+                        if plain.contains("⏎ send")
+                            || plain.contains("? for shortcuts")
+                            || plain.contains("esc to interrupt")
+                        {
+                            self.codex_session_ui_seen = true;
+                            false
+                        } else {
+                            plain.contains("Update available") && plain.contains("Update now")
+                        }
+                    };
+                self.codex_update_prompt_seen = picker_on_screen || picker_in_buffer;
+                if self.codex_update_prompt_seen && !self.codex_update_ui_styled {
+                    self.codex_update_ui_styled = picker_drawn_with_escapes(&self.output_buffer);
+                }
+            }
+            if !self.codex_session_ui_seen {
+                self.codex_update_started |= self.codex_update_prompt_seen
+                    && self.output_buffer.contains("Updating Codex via `");
+            }
+        }
+
+        // Extract and store the codex session ID (once per session). Lives in the
+        // shared path so the post-exit drain captures an ID in the final chunk too.
+        if crate::cli::is_codex_family(&self.cli)
+            && self.codex_restart.is_none()
+            && self.resumed.is_none()
+            && !self.codex_session_found
+        {
+            // While the startup updater may be running (picker seen, no session UI yet),
+            // package-manager text can carry UUIDs (request ids, temp paths): accept only
+            // Codex's own labelled lines, so a skipped update still captures the session.
+            let updater_phase = self.codex_update_prompt_seen && !self.codex_session_ui_seen;
+            // A noninteractive run (`codex exec`, `review`, ...) prints arbitrary text, UUIDs
+            // included: only Codex's own labelled lines may name its session there too.
+            let labelled_only = updater_phase || !self.codex_startup_update_eligible;
+            let found = if labelled_only {
+                // Scan the previous chunk's small overlap plus this whole chunk: the
+                // label and its UUID can arrive in separate PTY reads, and a large
+                // chunk must not push an early `session id:` out of a fixed tail.
+                let window = format!("{}{}", self.codex_label_overlap, output);
+                let hit = labelled_codex_session_id(&window);
+                let mut from = window.len().saturating_sub(128);
+                while !window.is_char_boundary(from) {
+                    from += 1;
+                }
+                self.codex_label_overlap = window[from..].to_string();
+                hit
+            } else {
+                codex_sessions::extract_session_id(output)
+            };
+            if let Some(session_id) = found {
+                (self.codex_session_store)(&self.cwd, &session_id);
+                self.codex_session_found = true;
+                debug!("Stored codex session ID: {}", session_id);
+            }
+        }
+
+        // Keep raw output buffer size reasonable
+        if self.output_buffer.len() > 100000 {
+            if crate::cli::is_codex_family(&self.cli)
+                && self.codex_startup_update_eligible
+                && !self.codex_session_summary_seen
+            {
+                let plain = strip_ansi_escapes::strip_str(&self.output_buffer);
+                self.codex_session_summary_seen = has_codex_session_summary(&plain);
+            }
+            debug!(
+                "Output buffer truncated (was {} bytes)",
+                self.output_buffer.len()
+            );
+            let split_at = find_char_boundary(&self.output_buffer, 50000);
+            self.output_buffer = self.output_buffer.split_off(split_at);
+        }
+        true
+    }
+
+    pub fn completed_codex_startup_update(&self) -> bool {
+        self.codex_update_completed
+    }
+
+    fn detect_codex_startup_update(&self) -> bool {
+        // Only the interactive TUI (alternate screen, or an inline picker drawn with
+        // terminal escapes) offers the startup updater; plain-text output can merely mention one.
+        if !self.codex_startup_update_eligible
+            || !(self.used_alt_screen || self.codex_update_ui_styled)
+            || self.codex_session_ui_seen
+            || !self.codex_update_started
+            || self.codex_session_found
+            || self.codex_session_summary_seen
+        {
+            return false;
+        }
+        let output = strip_ansi_escapes::strip_str(&self.output_buffer);
+        // A thread that was already open reports its exit summary before
+        // running the updater, including when it cannot be resumed.
+        !has_codex_session_summary(&output)
+            && output.trim_end().lines().last().is_some_and(|line| {
+                line.trim() == "🎉 Update ran successfully! Please restart Codex."
+            })
+    }
+
+    /// Handle live PTY output and respond to the agent.
+    async fn handle_output(
+        &mut self,
+        output: &str,
+        msg_ctx: &mut MessageContext,
+        stdout_tx: &mpsc::Sender<String>,
+    ) -> Result<()> {
+        if !self.record_output(output, stdout_tx).await {
+            if let Some(ref mut bridge) = self.ndjson_bridge {
+                if let Some(bytes) = bridge.take_outbound_pty() {
+                    if let Ok(mut w) = msg_ctx.writer.lock() {
+                        let _ = w.write_all(&bytes);
+                        let _ = w.flush();
+                    }
+                }
+            }
+            return Ok(());
         }
 
         // Write back any terminal query responses (DSR, DA) to child process.
@@ -1145,25 +2146,6 @@ impl AgentContext {
             w.flush()?;
         }
 
-        // Extract and store codex session ID (once per session)
-        if crate::cli::is_codex_family(&self.cli) && !self.codex_session_found {
-            if let Some(session_id) = codex_sessions::extract_session_id(output) {
-                codex_sessions::store_session(&self.cwd, &session_id);
-                self.codex_session_found = true;
-                debug!("Stored codex session ID: {}", session_id);
-            }
-        }
-
-        // Keep raw output buffer size reasonable
-        if self.output_buffer.len() > 100000 {
-            debug!(
-                "Output buffer truncated (was {} bytes)",
-                self.output_buffer.len()
-            );
-            let split_at = find_char_boundary(&self.output_buffer, 50000);
-            self.output_buffer = self.output_buffer.split_off(split_at);
-        }
-
         // Mark stdout received
         self.next_stdout.ready().await;
 
@@ -1177,8 +2159,20 @@ impl AgentContext {
             self.panic_esc_sent_at = None;
         }
 
-        // Check patterns
-        self.check_patterns(msg_ctx).await?;
+        // Check patterns. A chatty TUI (codex repaints in hundreds of tiny
+        // frames) would otherwise render the whole screen and run every regex
+        // per chunk. Within PATTERN_CHECK_MIN_GAP of the last check, defer
+        // instead: clearing the checked-hash makes the 50ms heartbeat re-run it.
+        let now = Instant::now();
+        if self
+            .last_output_check_at
+            .is_some_and(|t| now.duration_since(t) < PATTERN_CHECK_MIN_GAP)
+        {
+            self.last_checked_screen_hash = None;
+        } else {
+            self.last_output_check_at = Some(now);
+            self.check_patterns(msg_ctx).await?;
+        }
 
         Ok(())
     }
@@ -1324,7 +2318,15 @@ impl AgentContext {
                 let working = self.cli_config.working.iter().any(|p| p.is_match(&screen));
                 let ready = self.cli_config.ready.iter().any(|p| p.is_match(&screen));
                 let idle_ms = self.idle_waiter.idle_time_ms();
-                if !should_fire_retry(working, ready, idle_ms, RETRY_MIN_IDLE_MS) {
+                if self.auto_response_excluded(&screen)
+                    || !should_fire_retry(working, ready, idle_ms, RETRY_MIN_IDLE_MS)
+                    || !crate::usage_monitor::retry_allowed(
+                        &self.cwd,
+                        &self.cli,
+                        self.last_stdin_at
+                            .map_or(u64::MAX, |at| at.elapsed().as_millis() as u64),
+                    )
+                {
                     self.auto_retry_next_at = Some(now + Duration::from_millis(500));
                 } else {
                     self.auto_retry_streak = self.auto_retry_streak.saturating_add(1);
@@ -1348,6 +2350,10 @@ impl AgentContext {
                     self.auto_retry_next_at = Some(now + Duration::from_secs(next));
                 }
             }
+        }
+
+        if self.cli_config.quota_wait && self.quota.wait.is_some() {
+            self.quota_wait_tick(msg_ctx)?;
         }
 
         // A typingRespond key that changed nothing on screen was lost — e.g. the
@@ -1379,40 +2385,7 @@ impl AgentContext {
             self.check_patterns(msg_ctx).await?;
         }
 
-        // Idle screen scanner: re-check enter patterns after prolonged idle
-        // This catches prompts that appeared but were missed (e.g. after buffer clear)
-        if self.auto_yes_enabled && !self.pending_enter {
-            let idle_ms = self.idle_waiter.idle_time_ms();
-            if idle_ms >= IDLE_SCAN_INTERVAL_MS {
-                let should_scan = match self.last_idle_scan_at {
-                    Some(last) => last.elapsed().as_millis() as u64 >= IDLE_SCAN_INTERVAL_MS,
-                    None => true,
-                };
-                if should_scan {
-                    self.last_idle_scan_at = Some(Instant::now());
-                    let buffer = self.vterm.contents();
-                    let buffer_hash = hash_str(&buffer);
-                    // Skip if screen still equals the last handled action.
-                    // If it diverges, clear the suppression so identical
-                    // prompts can be re-handled after intervening output.
-                    if self.last_action_screen_hash != Some(buffer_hash) {
-                        self.last_action_screen_hash = None;
-                        for (idx, pattern) in self.cli_config.enter.iter().enumerate() {
-                            if pattern.is_match(&buffer) {
-                                debug!("Idle scan: enter pattern matched after {}ms idle", idle_ms);
-                                self.pending_enter = true;
-                                self.pending_enter_pattern = Some(idx);
-                                self.pending_enter_detected_at = Some(Instant::now());
-                                self.enter_sent_at = None;
-                                self.enter_retry_count = 0;
-                                self.last_action_screen_hash = Some(buffer_hash);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.scan_idle_enter(self.idle_waiter.idle_time_ms());
 
         // Handle pending Enter with idle wait and retry logic
         if self.pending_enter {
@@ -1521,6 +2494,44 @@ impl AgentContext {
         self.enter_sent_screen_hash != Some(hash_str(&self.vterm.contents()))
     }
 
+    /// Recover enter prompts missed by the regular pass after prolonged idle.
+    fn scan_idle_enter(&mut self, idle_ms: u64) {
+        if !self.auto_yes_enabled || self.pending_enter || idle_ms < IDLE_SCAN_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_idle_scan_at
+            .is_some_and(|last| last.elapsed().as_millis() < IDLE_SCAN_INTERVAL_MS.into())
+        {
+            return;
+        }
+        self.last_idle_scan_at = Some(Instant::now());
+
+        let buffer = self.vterm.contents();
+        let buffer_hash = hash_str(&buffer);
+        if self.last_action_screen_hash == Some(buffer_hash) {
+            return;
+        }
+
+        // A later identical prompt can be handled again after intervening output.
+        self.last_action_screen_hash = None;
+        if self.auto_response_excluded(&buffer) {
+            return;
+        }
+        for (idx, pattern) in self.cli_config.enter.iter().enumerate() {
+            if pattern.is_match(&buffer) {
+                debug!("Idle scan: enter pattern matched after {}ms idle", idle_ms);
+                self.pending_enter = true;
+                self.pending_enter_pattern = Some(idx);
+                self.pending_enter_detected_at = Some(Instant::now());
+                self.enter_sent_at = None;
+                self.enter_retry_count = 0;
+                self.last_action_screen_hash = Some(buffer_hash);
+                break;
+            }
+        }
+    }
+
     /// Whether the current screen still shows the prompt that scheduled the
     /// pending Enter (the same `enter` pattern, and nothing in `enterExclude`).
     fn enter_target_on_screen(&self) -> bool {
@@ -1528,12 +2539,14 @@ impl AgentContext {
         let target = self
             .pending_enter_pattern
             .and_then(|i| self.cli_config.enter.get(i));
-        !self
-            .cli_config
+        !self.auto_response_excluded(&screen) && target.is_some_and(|p| p.is_match(&screen))
+    }
+
+    fn auto_response_excluded(&self, screen: &str) -> bool {
+        self.cli_config
             .enter_exclude
             .iter()
-            .any(|p| p.is_match(&screen))
-            && target.is_some_and(|p| p.is_match(&screen))
+            .any(|p| p.is_match(screen))
     }
 
     /// Actually send the Enter key
@@ -1566,6 +2579,115 @@ impl AgentContext {
         self.idle_waiter.ping();
         self.mark_stdin_sent();
         Ok(())
+    }
+
+    /// Perform what the quota tracker asks for on this heartbeat.
+    fn quota_wait_tick(&mut self, msg_ctx: &MessageContext) -> Result<()> {
+        use crate::quota_wait::QuotaAction;
+        let screen = self.vterm.contents();
+        let working = self.cli_config.working.iter().any(|p| p.is_match(&screen));
+        let ready = self.cli_config.ready.iter().any(|p| p.is_match(&screen))
+            && !self
+                .cli_config
+                .needs_input
+                .iter()
+                .any(|p| p.is_match(&screen));
+        // Starting a command needs both input and output to be quiet. Once
+        // /usage is typed, only keyboard activity should postpone its Enter:
+        // an idle TUI may keep repainting the prompt and resetting output idle.
+        // Keep the same keyboard debounce and prompt/working/menu guards.
+        let idle_ms = if self
+            .quota
+            .wait
+            .as_ref()
+            .is_some_and(|w| matches!(w.usage, crate::quota_wait::UsagePhase::Typed(_)))
+        {
+            self.last_stdin_at
+                .map_or(0, |at| at.elapsed().as_millis() as u64)
+        } else {
+            self.idle_waiter.idle_time_ms()
+        };
+        let at_prompt = should_fire_retry(working, ready, idle_ms, RETRY_MIN_IDLE_MS);
+        match self.quota.on_tick(Instant::now(), at_prompt) {
+            QuotaAction::None => {}
+            QuotaAction::TypeUsage => self.quota_write(msg_ctx, b"/usage")?,
+            QuotaAction::EnterUsage => self.quota_write(msg_ctx, b"\r")?,
+            QuotaAction::CloseUsage => send_esc(&msg_ctx.writer)?,
+            QuotaAction::Notify(line) => self.notify_quota_sender(&line),
+            QuotaAction::Resend(bytes) => {
+                warn!("Quota wait: resending the interrupted input");
+                self.quota_write(msg_ctx, &bytes)?;
+            }
+            QuotaAction::Recovered => {
+                info!("Quota wait: the resend went through, wait over");
+                self.publish_quota_wait();
+            }
+        }
+        Ok(())
+    }
+
+    fn quota_write(&mut self, msg_ctx: &MessageContext, bytes: &[u8]) -> Result<()> {
+        {
+            let mut w = msg_ctx
+                .writer
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Lock: {}", e))?;
+            w.write_all(bytes)?;
+            w.flush()?;
+        }
+        self.idle_waiter.ping();
+        self.mark_stdin_sent();
+        Ok(())
+    }
+
+    /// Mirror the tracker's wait into this agent's pid record (`ay ls`).
+    fn publish_quota_wait(&self) {
+        let rec = self
+            .quota
+            .wait
+            .as_ref()
+            .map(|w| crate::pid_store::QuotaWaitRecord {
+                until: w.reset_unix_ms,
+                next_at: w.next_unix_ms,
+                attempt: w.attempt,
+            });
+        crate::pid_store::PidStore::new().set_quota_wait(self.pid, rec);
+    }
+
+    /// Tell the agent that handed out the task when to expect this one back:
+    /// a detached `ay send` to the latest envelope's reply address, sent as
+    /// this agent (AGENT_YES_PID = our wrapper pid). Best-effort.
+    fn notify_quota_sender(&mut self, line: &str) {
+        let Some(to) = self.quota.reply_to.clone() else {
+            info!("Quota wait: no reply address seen, nobody to tell");
+            return;
+        };
+        info!("Quota wait: telling {} — {}", to, line);
+        self.quota_notices.push((to.clone(), line.to_string()));
+        if cfg!(test) {
+            return;
+        }
+        let launcher = std::env::var("AGENT_YES_JS_CLI")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ay".to_string());
+        let spawned = std::process::Command::new(&launcher)
+            .args(["send", &to, line])
+            .env("AGENT_YES_PID", std::process::id().to_string())
+            .current_dir(&self.cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match spawned {
+            // Reap it off-thread so it never lingers as a zombie.
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => warn!("Quota wait: could not run `{} send`: {}", launcher, e),
+        }
     }
 
     /// Best-effort structured record of the nudge into this agent's own
@@ -1751,7 +2873,7 @@ impl AgentContext {
         }
         if self
             .scroll_bottom_checked_at
-            .is_some_and(|t| t.elapsed() < NEEDS_INPUT_SCAN_EVERY)
+            .is_some_and(|t| t.elapsed() < SCROLL_BOTTOM_SCAN_EVERY)
         {
             return Ok(());
         }
@@ -1763,6 +2885,9 @@ impl AgentContext {
             .iter()
             .any(|p| p.is_match(&screen));
         let hash = hash_str(&screen);
+        // Dedupe only applies to one uninterrupted scrolled-up episode.
+        self.scroll_bottom_sent_hash =
+            retain_scroll_bottom_sent(scrolled_up, self.scroll_bottom_sent_hash);
         if !should_scroll_bottom(
             scrolled_up,
             self.idle_waiter.idle_time_ms(),
@@ -1801,6 +2926,37 @@ impl AgentContext {
     async fn check_patterns(&mut self, msg_ctx: &mut MessageContext) -> Result<()> {
         // Use vterm rendered screen for pattern matching (correctly handles cursor movement, clearing, etc.)
         let buffer = self.vterm.contents();
+        let blocked = self
+            .cli_config
+            .needs_input
+            .iter()
+            .any(|rx| rx.is_match(&buffer));
+        self.menu_on_screen = blocked;
+        let excluded = self.auto_response_excluded(&buffer);
+        let approval = if self.cli == "agy" {
+            self.subagent_approval
+                .next(&buffer, self.auto_yes_enabled, blocked)
+        } else {
+            None
+        };
+        let queued = self.queued_immediate.next(
+            &self.cli,
+            &buffer,
+            self.auto_yes_enabled,
+            blocked || excluded || (self.cli == "agy" && self.subagent_approval.visible),
+        );
+        if let Some(shortcut) = approval.or(queued) {
+            {
+                let mut writer = msg_ctx
+                    .writer
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("Lock: {e}"))?;
+                writer.write_all(shortcut)?;
+                writer.flush()?;
+            }
+            self.idle_waiter.ping();
+            self.mark_stdin_sent();
+        }
 
         // Short-circuit if screen contents are byte-identical to the last
         // check. Sticky state (is_fatal, ready, pending_enter) cannot transition
@@ -1811,6 +2967,37 @@ impl AgentContext {
             return Ok(());
         }
         self.last_checked_screen_hash = Some(buffer_hash);
+
+        if self.cli_config.quota_wait {
+            use crate::quota_wait::ScreenEvent;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            match self.quota.on_screen(&buffer, Instant::now(), now_ms) {
+                ScreenEvent::None => {}
+                ScreenEvent::Started => {
+                    let w = self.quota.wait.as_ref();
+                    warn!(
+                        "Quota wait: cap hit, expected back at {} — resending with backoff",
+                        w.map(|w| crate::quota_wait::local_hhmm(w.reset_unix_ms))
+                            .unwrap_or_default()
+                    );
+                    self.publish_quota_wait();
+                }
+                ScreenEvent::Failed => {
+                    let w = self.quota.wait.as_ref();
+                    warn!(
+                        "Quota wait: resend hit the cap again (attempt {})",
+                        w.map(|w| w.attempt).unwrap_or(0)
+                    );
+                    self.publish_quota_wait();
+                }
+                ScreenEvent::UsageRead => {
+                    self.publish_quota_wait();
+                    if let Some(wait) = self.quota.wait.as_ref() {
+                        crate::usage_monitor::cache_agy(&self.cwd, self.pid, &wait.limits);
+                    }
+                }
+            }
+        }
 
         // Auto-retry on recoverable API errors (overload / rate-limit / usage-
         // limit). Evaluated BEFORE fatal so these don't kill the session. We only
@@ -1878,6 +3065,10 @@ impl AgentContext {
         // Check ready patterns
         for pattern in &self.cli_config.ready {
             if pattern.is_match(&buffer) {
+                if let Some(r) = self.resumed.as_mut().filter(|_| !self.resume_ready) {
+                    self.resume_ready = true;
+                    let _ = r.event("ready");
+                }
                 if !self.stdin_ready.is_ready().await {
                     debug!("Ready pattern matched");
                     self.stdin_ready.ready().await;
@@ -1887,7 +3078,6 @@ impl AgentContext {
             }
         }
 
-        // If auto-yes is disabled, don't auto-respond
         if !self.auto_yes_enabled {
             return Ok(());
         }
@@ -1903,6 +3093,11 @@ impl AgentContext {
         // suppression so that if an identical prompt later reappears (after
         // any intervening output), one-shot patterns can fire again.
         self.last_action_screen_hash = None;
+
+        // Leave manual-choice screens to the user.
+        if self.auto_response_excluded(&buffer) {
+            return Ok(());
+        }
 
         // Check typing response patterns
         for (response, patterns) in &self.cli_config.typing_respond {
@@ -1926,17 +3121,8 @@ impl AgentContext {
         }
 
         // Check enter patterns
-        let enter_excluded = self
-            .cli_config
-            .enter_exclude
-            .iter()
-            .any(|pattern| pattern.is_match(&buffer));
         for (idx, pattern) in self.cli_config.enter.iter().enumerate() {
             if pattern.is_match(&buffer) {
-                if enter_excluded {
-                    debug!("Enter pattern matched but excluded");
-                    return Ok(());
-                }
                 if !self.pending_enter {
                     debug!("Enter pattern matched, scheduling Enter after idle");
                     self.pending_enter = true;
@@ -1975,6 +3161,15 @@ fn is_stalled(
 const CTRL_END: &[u8] = b"\x1b[1;5F";
 const SCROLL_BOTTOM_IDLE_DEFAULT_SECS: u64 = 300;
 
+/// The nudge dedupe only holds for one uninterrupted scrolled-up episode.
+fn retain_scroll_bottom_sent(scrolled_up: bool, last_sent: Option<u64>) -> Option<u64> {
+    if scrolled_up {
+        last_sent
+    } else {
+        None
+    }
+}
+
 fn scroll_bottom_idle_secs() -> u64 {
     std::env::var("AGENT_YES_SCROLL_BOTTOM_IDLE_SECS")
         .ok()
@@ -1993,6 +3188,8 @@ fn should_scroll_bottom(
 ) -> bool {
     scrolled_up && idle_ms >= limit_ms && last_sent_hash != Some(screen_hash)
 }
+
+const SCROLL_BOTTOM_SCAN_EVERY: Duration = Duration::from_secs(5);
 
 const NEEDS_INPUT_SCAN_EVERY: Duration = Duration::from_secs(5);
 const NEEDS_INPUT_ALERT_DEFAULT_SECS: u64 = 600;
@@ -2103,6 +3300,79 @@ fn hash_str(s: &str) -> u64 {
     hasher.finish()
 }
 
+/// Whether ANSI-stripped Codex output contains an existing-session exit summary.
+/// A session id on one of Codex's own lines (`codex resume <uuid>`, `Session ID: <uuid>`).
+fn labelled_codex_session_id(output: &str) -> Option<String> {
+    strip_ansi_escapes::strip_str(output)
+        .lines()
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            // Only the text AFTER the label can name the session: an unrelated UUID
+            // earlier on the line (`<request-id>\rcodex resume <session-id>`) must not win.
+            let after = ["codex resume ", "session id:"]
+                .iter()
+                .filter_map(|label| lower.find(label).map(|i| i + label.len()))
+                .min()?;
+            // The id must follow the label directly (after optional separators), so a
+            // later unrelated UUID on the same line (`codex resume --last failed;
+            // request-id: <uuid>`) is never mistaken for the session.
+            let rest = line[after..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '"' | '\'' | '`')
+            });
+            codex_sessions::extract_session_id(rest.get(..36)?)
+        })
+}
+
+/// Whether the startup picker in the raw output was drawn with terminal escapes
+/// (an escape byte just before, or between, "Update available" and "Update now").
+fn picker_drawn_with_escapes(raw: &str) -> bool {
+    // Styling can sit between the words (`Update \x1b[1mavailable`), so match the
+    // heading across spaces and CSI sequences instead of as one contiguous string.
+    let mut search = 0;
+    while let Some(i) = raw[search..].find("Update") {
+        let start = search + i;
+        search = start + "Update".len();
+        let mut rest = &raw[search..];
+        loop {
+            if let Some(t) = rest.strip_prefix(' ') {
+                rest = t;
+            } else if let Some(t) = rest.strip_prefix("\x1b[") {
+                let n = t
+                    .find(|c: char| ('\u{40}'..='\u{7e}').contains(&c))
+                    .map_or(t.len(), |k| k + 1);
+                rest = &t[n..];
+            } else {
+                break;
+            }
+        }
+        if !rest.starts_with("available") {
+            continue;
+        }
+        let end = rest.find("Update now").map_or(raw.len(), |k| {
+            raw.len() - rest.len() + k + "Update now".len()
+        });
+        let mut from = start.saturating_sub(8);
+        while !raw.is_char_boundary(from) {
+            from -= 1;
+        }
+        return raw[from..end].contains('\x1b');
+    }
+    false
+}
+
+fn has_codex_session_summary(plain: &str) -> bool {
+    plain.lines().map(str::trim).any(|line| {
+        [
+            "To continue this session",
+            "To reconnect, run:",
+            "Session ID:",
+            "Token usage:",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+    })
+}
+
 /// Find the nearest char boundary at or after `at`, so split_off won't panic on multi-byte UTF-8.
 fn find_char_boundary(s: &str, at: usize) -> usize {
     if at >= s.len() {
@@ -2131,6 +3401,17 @@ mod tests {
     }
 
     #[test]
+    fn prompt_question_finds_the_question_line() {
+        let screen =
+            "output\n╭────╮\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯";
+        assert_eq!(super::prompt_question(screen), "Do you want to proceed?");
+        assert_eq!(
+            super::prompt_question("no prompt here"),
+            "(question not found on screen)"
+        );
+    }
+
+    #[test]
     fn scroll_bottom_fires_only_when_scrolled_up_and_idle() {
         use super::should_scroll_bottom;
         let limit = 300_000;
@@ -2143,6 +3424,21 @@ mod tests {
     }
 
     #[test]
+    fn scroll_bottom_dedupe_clears_when_marker_leaves_screen() {
+        use super::{retain_scroll_bottom_sent, should_scroll_bottom};
+        assert_eq!(retain_scroll_bottom_sent(true, Some(7)), Some(7));
+        assert_eq!(retain_scroll_bottom_sent(false, Some(7)), None);
+        let limit = 300_000;
+        assert!(should_scroll_bottom(
+            true,
+            limit,
+            limit,
+            7,
+            retain_scroll_bottom_sent(false, Some(7))
+        ));
+    }
+
+    #[test]
     fn claude_scrolled_up_marker_matches_fullscreen_hint() {
         let cfg = crate::config::get_cli_config("claude").unwrap();
         let hint = "  126                     Jump to bottom (ctrl+End) ↓";
@@ -2150,16 +3446,6 @@ mod tests {
         assert!(!cfg.scrolled_up.iter().any(|p| p.is_match("❯ 1. yes")));
     }
 
-    #[test]
-    fn prompt_question_finds_the_question_line() {
-        let screen =
-            "output\n╭────╮\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯";
-        assert_eq!(super::prompt_question(screen), "Do you want to proceed?");
-        assert_eq!(
-            super::prompt_question("no prompt here"),
-            "(question not found on screen)"
-        );
-    }
     use super::*;
 
     // ---- trust-dialog auto-accept race -----------------------------------
@@ -2210,10 +3496,13 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with_cli("claude")
+        }
+        fn with_cli(cli: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let ctx = AgentContext::new(
-                "claude".into(),
-                crate::config::get_cli_config("claude").unwrap(),
+                cli.into(),
+                crate::config::get_cli_config(cli).unwrap(),
                 false,
                 false,
                 true,
@@ -2256,6 +3545,232 @@ mod tests {
         }
     }
 
+    fn quota_frame(id: &str) -> String {
+        format!(
+            "\u{1b}[2J\u{1b}[H\u{26a0} Individual quota reached. Please upgrade your subscription to increase your\r\n\r\nlimits. Resets in 4m56s.\r\n\r\nError ID: {id}\r\n\r\n> "
+        )
+    }
+
+    #[tokio::test]
+    async fn quota_banner_starts_a_wait_only_where_configured() {
+        let mut agy = Harness::with_cli("agy");
+        agy.ctx
+            .set_launch_prompt("<ay-msg 1a2b3c4d from x \u{2014} reply: ay send 0123abcd \"...\">\nbuild it\n</ay-msg 1a2b3c4d>");
+        agy.screen(&quota_frame("id-1")).await;
+        let w = agy.ctx.quota.wait.as_ref().expect("agy waits out the cap");
+        assert_eq!(w.attempt, 0);
+        assert!(w.resend.ends_with(b"</ay-msg 1a2b3c4d>\r"));
+        assert_eq!(agy.ctx.quota.reply_to.as_deref(), Some("0123abcd"));
+        // The banner staying on screen is the same failure, not a new one.
+        agy.screen(&quota_frame("id-1")).await;
+        assert_eq!(agy.ctx.quota.wait.as_ref().unwrap().attempt, 0);
+
+        let mut claude = Harness::new();
+        claude.screen(&quota_frame("id-1")).await;
+        assert!(claude.ctx.quota.wait.is_none());
+    }
+
+    #[tokio::test]
+    async fn quota_usage_enter_survives_prompt_redraws() {
+        let mut h = Harness::with_cli("agy");
+        h.screen(&quota_frame("id-1")).await;
+        h.ctx.idle_waiter.advance(RETRY_MIN_IDLE_MS);
+        h.ctx.quota_wait_tick(&h.msg).unwrap();
+        assert_eq!(h.out.take(), "/usage");
+
+        let typed_at = Instant::now() - Duration::from_millis(RETRY_MIN_IDLE_MS + 1);
+        h.ctx.quota.wait.as_mut().unwrap().usage = crate::quota_wait::UsagePhase::Typed(typed_at);
+        h.ctx.last_stdin_at = Some(typed_at);
+        for frame in [
+            "\x1b[2J\x1b[H> /usage\r\nesc to cancel\r\n? for shortcuts",
+            "\x1b[2J\x1b[H> 2. Ask first\r\n? for shortcuts",
+            "\x1b[2J\x1b[HLoading",
+        ] {
+            h.screen(frame).await;
+            h.ctx.quota_wait_tick(&h.msg).unwrap();
+            assert_eq!(h.out.take(), "", "must still honor the screen guards");
+        }
+        // An idle TUI can repaint its prompt/footer without new keyboard input.
+        // Each visible repaint resets the output idle clock.
+        h.screen("\x1b[2J\x1b[H> /usage\r\n? for shortcuts").await;
+        h.ctx.last_stdin_at = Some(Instant::now());
+        h.ctx.quota_wait_tick(&h.msg).unwrap();
+        assert_eq!(
+            h.out.take(),
+            "",
+            "recent keyboard input still postpones Enter"
+        );
+        h.ctx.last_stdin_at = Some(typed_at);
+        h.ctx.quota_wait_tick(&h.msg).unwrap();
+        assert_eq!(h.out.take(), "\r");
+    }
+
+    #[tokio::test]
+    async fn subagent_approval_writes_only_ctrl_k_once_per_card() {
+        let mut h = Harness::new();
+        h.ctx.cli = "agy".into();
+        h.ctx.cli_config = crate::config::get_cli_config("agy").unwrap();
+        let card = "\x1b[2J\x1b[HRunning\r\n┃ worker needs approval for Bash\r\n┃ Bash(echo sample)\r\n┃ ctrl+k approve · alt+j manage\r\n> ";
+        h.screen(card).await;
+        assert_eq!(h.out.take(), "\x0b");
+        h.screen("\x1b[HRunning 2s").await;
+        h.tick(1200).await;
+        assert_eq!(h.out.take(), "", "no Enter or repeated approval");
+        h.screen("\x1b[2J\x1b[H> ").await;
+        h.tick(30).await;
+        h.screen(card).await;
+        assert_eq!(h.out.take(), "\x0b");
+    }
+
+    #[tokio::test]
+    async fn subagent_approval_respects_manual_mode_and_competing_menu() {
+        let mut h = Harness::new();
+        h.ctx.cli = "agy".into();
+        h.ctx.cli_config = crate::config::get_cli_config("agy").unwrap();
+        h.ctx.auto_yes_enabled = false;
+        let card = "\x1b[2J\x1b[H┃ worker needs approval for Bash\r\n┃ Bash(echo sample)\r\n┃ ctrl+k approve";
+        h.screen(card).await;
+        assert_eq!(h.out.take(), "");
+        h.ctx.auto_yes_enabled = true;
+        h.screen(&format!("{card}\r\n> 2. No")).await;
+        assert_eq!(h.out.take(), "");
+    }
+
+    #[tokio::test]
+    async fn subagent_approval_ignores_standalone_footer() {
+        let mut h = Harness::new();
+        h.ctx.cli = "agy".into();
+        h.ctx.cli_config = crate::config::get_cli_config("agy").unwrap();
+        h.screen("\x1b[2J\x1b[H┃ ctrl+k approve").await;
+        assert_eq!(h.out.take(), "");
+    }
+
+    #[tokio::test]
+    async fn queued_immediate_writes_only_alt_m_despite_spinner_redraws() {
+        let mut h = Harness::new();
+        h.ctx.cli = "agy".into();
+        h.ctx.cli_config = crate::config::get_cli_config("agy").unwrap();
+        let frame = "\u{1b}[2J\u{1b}[HRunning command...\r\n▸ synthetic message (alt+m to send immediately)\r\n> ";
+        h.screen(frame).await;
+        assert_eq!(h.out.take(), "\u{1b}m");
+        h.screen("\u{1b}[HRunning command... 2s").await;
+        h.tick(1200).await;
+        assert_eq!(h.out.take(), "", "neither Enter nor repeated Alt+M is sent");
+        h.screen("\u{1b}[2J\u{1b}[H> ").await;
+        h.tick(30).await;
+        h.screen(frame).await;
+        assert_eq!(h.out.take(), "\u{1b}m");
+    }
+
+    #[tokio::test]
+    async fn queued_immediate_respects_manual_mode_and_permission_menu() {
+        let mut h = Harness::new();
+        h.ctx.cli = "agy".into();
+        h.ctx.cli_config = crate::config::get_cli_config("agy").unwrap();
+        h.ctx.auto_yes_enabled = false;
+        h.screen("\u{1b}[2J\u{1b}[H▸ synthetic message (alt+m to send immediately)")
+            .await;
+        assert_eq!(h.out.take(), "");
+        h.ctx.auto_yes_enabled = true;
+        h.screen("\u{1b}[2J\u{1b}[H> 2. No\r\n▸ synthetic message (alt+m to send immediately)")
+            .await;
+        h.tick(30).await;
+        assert_eq!(h.out.take(), "");
+    }
+
+    #[tokio::test]
+    async fn claude_queued_immediate_writes_only_ctrl_x_ctrl_s_despite_spinner_redraws() {
+        for cli in ["claude", "glm"] {
+            let mut h = Harness::with_cli(cli);
+            let frame = "\u{1b}[2J\u{1b}[H  synthetic queued message\r\n  ctrl+x ctrl+s to send now\r\n✻ Working… (5s)\r\n────────\r\n❯ Press up to edit queued messages\r\n────────";
+            h.screen(frame).await;
+            assert_eq!(
+                h.out.take(),
+                "\x18\x13",
+                "writes raw Ctrl+X Ctrl+S for {cli}"
+            );
+            h.screen("\u{1b}[3;1H✻ Working… (6s)").await;
+            h.tick(1200).await;
+            assert_eq!(
+                h.out.take(),
+                "",
+                "neither Enter nor repeated Ctrl+X Ctrl+S is sent for {cli}"
+            );
+            h.screen("\u{1b}[2J\u{1b}[H❯ ").await;
+            h.tick(30).await;
+            h.screen(frame).await;
+            assert_eq!(
+                h.out.take(),
+                "\x18\x13",
+                "re-arms after the queue hint clears for {cli}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_queued_immediate_respects_manual_mode_and_menus() {
+        let mut h = Harness::new();
+        h.ctx.auto_yes_enabled = false;
+        h.screen("\u{1b}[2J\u{1b}[H  ctrl+x ctrl+s to send now\r\n✻ Working… (5s)")
+            .await;
+        h.tick(30).await;
+        assert_eq!(h.out.take(), "");
+
+        h.ctx.auto_yes_enabled = true;
+        h.screen("\u{1b}[2J\u{1b}[H  ctrl+x ctrl+s to send now\r\n❯ 1. Yes, allow once\r\n  2. No")
+            .await;
+        h.tick(30).await;
+        assert_eq!(h.out.take(), "", "suppressed while permission menu is open");
+
+        h.screen(
+            "\u{1b}[2J\u{1b}[H  ctrl+x ctrl+s to send now\r\n❯ 1. Yes, proceed\r\n  2. Chat about this",
+        )
+        .await;
+        h.tick(30).await;
+        assert_eq!(h.out.take(), "", "suppressed while question menu is open");
+
+        h.screen("\u{1b}[2J\u{1b}[H  ctrl+x ctrl+s to send now\r\n✻ Working… (6s)")
+            .await;
+        h.tick(30).await;
+        assert_eq!(h.out.take(), "\x18\x13", "fires once menu clears");
+    }
+
+    #[tokio::test]
+    async fn claude_queued_immediate_ignores_agy_hint_and_prose() {
+        let mut h = Harness::new();
+        h.screen("\u{1b}[2J\u{1b}[H▸ synthetic message (alt+m to send immediately)")
+            .await;
+        h.tick(30).await;
+        assert_eq!(h.out.take(), "");
+        h.screen("\u{1b}[2J\u{1b}[HPress ctrl+x ctrl+s to send now\r\n❯ ")
+            .await;
+        h.tick(30).await;
+        assert_eq!(h.out.take(), "");
+    }
+
+    #[tokio::test]
+    async fn manual_question_blocks_initial_delayed_and_idle_auto_enter() {
+        const PERMISSION: &str = "\x1b[2J\x1b[H❯ 1. Yes, allow once\r\n  2. No";
+        const QUESTION: &str = "\x1b[2J\x1b[H❯ 1. Yes, proceed\r\n  2. Later\r\n  3. Type something.\r\n  4. Chat about this";
+        let mut h = Harness::new();
+
+        h.screen(QUESTION).await;
+        assert!(!h.ctx.pending_enter);
+        h.ctx.scan_idle_enter(IDLE_SCAN_INTERVAL_MS);
+        assert!(!h.ctx.pending_enter, "idle scan must honor the exclusion");
+        assert_eq!(h.out.take(), "");
+
+        h.screen(PERMISSION).await;
+        assert!(
+            h.ctx.pending_enter,
+            "ordinary permissions still auto-confirm"
+        );
+        h.screen(QUESTION).await;
+        h.tick(600).await;
+        assert!(!h.ctx.pending_enter);
+        assert_eq!(h.out.take(), "", "a queued Enter must not pick an answer");
+    }
+
     #[tokio::test]
     async fn trust_dialog_enter_never_lands_on_no_exit() {
         let mut h = Harness::new();
@@ -2270,6 +3785,40 @@ mod tests {
             assert!(
                 !sent.contains('\r'),
                 "Enter sent while cursor on No: {sent:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn onboarding_quoted_theme_does_not_type_enter() {
+        for cli in ["claude", "glm"] {
+            let mut h = Harness::new();
+            h.ctx.cli = cli.into();
+            h.ctx.cli_config = crate::config::get_cli_config(cli).unwrap();
+            h.screen("\u{1b}[2J\u{1b}[HThe example shows ❯ ✔ Auto (match terminal) when selected.\r\n\r\n❯ ")
+                .await;
+            h.tick(100).await;
+            assert_eq!(
+                h.out.take(),
+                "",
+                "quoted theme must not inject input for {cli}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn onboarding_live_theme_still_types_enter() {
+        for cli in ["claude", "glm"] {
+            let mut h = Harness::new();
+            h.ctx.cli = cli.into();
+            h.ctx.cli_config = crate::config::get_cli_config(cli).unwrap();
+            h.screen("\u{1b}[2J\u{1b}[HChoose the text style that looks best with your terminal\r\n ❯ ✔ Auto (match terminal)\r\n   Dark mode")
+                .await;
+            h.tick(100).await;
+            assert_eq!(
+                h.out.take(),
+                "\r",
+                "live theme must accept its default for {cli}"
             );
         }
     }
@@ -2417,6 +3966,38 @@ mod tests {
             downs += h.out.take().matches(DOWN).count();
         }
         assert_eq!(downs, 1 + TYPING_RESPOND_MAX_RESENDS as usize);
+    }
+
+    #[test]
+    fn raw_input_order_is_kept_across_the_readiness_transition() {
+        let mut queued = b"first ".to_vec();
+        // The agent became ready between heartbeats; a new chunk arrives first.
+        let out = forward_bytes(&mut queued, b"second");
+        assert_eq!(out, b"first second");
+        assert!(queued.is_empty());
+        // Nothing held back: the chunk passes through unchanged.
+        assert_eq!(forward_bytes(&mut queued, b"third"), b"third");
+    }
+
+    #[test]
+    fn test_stdin_reaches_a_menu_shown_before_first_ready() {
+        // Startup, auto-yes on, no ready prompt yet: keys are held back...
+        assert!(!should_forward_stdin(false, true, false));
+        // ...unless a needs-input menu (e.g. a login picker) is waiting for them.
+        assert!(should_forward_stdin(false, true, true));
+        // Unchanged paths: ready gate open, or auto-yes off.
+        assert!(should_forward_stdin(true, true, false));
+        assert!(should_forward_stdin(false, false, false));
+    }
+
+    #[test]
+    fn test_agy_login_menu_is_needs_input_not_enter() {
+        // agy's first-run login picker (signed out): keys must get through, and
+        // auto-yes must never pick a sign-in method by itself.
+        let cfg = crate::config::get_cli_config("agy").unwrap();
+        let screen = " Welcome to the Antigravity CLI. You are currently not signed in.\n\n Select login method:\n > 1. Google OAuth\n   2. Use a Google Cloud project\n\n ↑/↓ Navigate · enter Select";
+        assert!(cfg.needs_input.iter().any(|rx| rx.is_match(screen)));
+        assert!(!cfg.enter.iter().any(|rx| rx.is_match(screen)));
     }
 
     #[test]
@@ -2750,5 +4331,309 @@ mod tests {
         assert!(!tail.is_empty());
         // split_at should be on a char boundary (multiple of 3 for 门)
         assert_eq!(split_at % 3, 0);
+    }
+
+    #[test]
+    fn terminal_auto_replies_are_not_human_input() {
+        for reply in [
+            &b"\x1b[0n"[..],
+            b"\x1b[12;40R",
+            b"\x1b]11;rgb:ffff/ffff/ffff\x07",
+            b"\x1b]10;rgb:0/0/0\x1b\\",
+        ] {
+            assert!(!is_human_input(reply), "{reply:?}");
+        }
+        for typed in [&b"ls\r"[..], b"\x1b[A", b"y", b"\x1b]0;title\x07"] {
+            assert!(is_human_input(typed), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_csi_and_osc_replies_in_one_chunk_are_not_human_input() {
+        assert!(!is_human_input(
+            b"\x1b[12;40R\x1b]11;rgb:ffff/ffff/ffff\x07"
+        ));
+        assert!(is_human_input(
+            b"\x1b[12;40R\x1b]11;rgb:ffff/ffff/ffff\x07y"
+        ));
+    }
+
+    #[test]
+    fn replies_split_across_reads_are_not_human_input() {
+        let mut t = StdinReplyTracker::default();
+        assert!(!t.is_human(b"\x1b[12;"));
+        assert!(!t.is_human(b"40R"));
+        assert!(t.is_human(b"a"), "nothing is held back afterwards");
+
+        let mut t = StdinReplyTracker::default();
+        assert!(!t.is_human(b"\x1b[12;40R\x1b]11;rgb:ff"));
+        assert!(!t.is_human(b"ff/ffff/ffff\x07"));
+
+        // Normal text after a held prefix flushes it as typing.
+        let mut t = StdinReplyTracker::default();
+        assert!(!t.is_human(b"\x1b[12;"));
+        assert!(t.is_human(b"hello"));
+
+        // A bare Escape and a complete key sequence are never held.
+        let mut t = StdinReplyTracker::default();
+        assert!(t.is_human(b"\x1b"));
+        assert!(t.is_human(b"\x1b[A"));
+
+        // The held prefix is bounded.
+        let mut t = StdinReplyTracker::default();
+        let mut long = b"\x1b]11;".to_vec();
+        long.extend(std::iter::repeat_n(b'a', 200));
+        assert!(t.is_human(&long));
+    }
+
+    use std::sync::Mutex;
+    static STORED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record_store(_cwd: &str, id: &str) {
+        STORED.lock().unwrap().push(id.to_string());
+    }
+
+    const UPDATE_TRANSCRIPT: &str = "\x1b[?1049h\x1b[1mUpdate available\x1b[0m\r\n1. Update now\r\n2. Skip\r\n\x1b[?1049l\r\nUpdating Codex via `test package manager`...\r\n\u{1f389} Update ran successfully! Please restart Codex.\r\n";
+
+    #[tokio::test]
+    async fn post_exit_drain_captures_the_codex_session_id() {
+        let mut h = Harness::with_cli("codex");
+        h.ctx.codex_session_store = record_store;
+        // The same call the exit drain makes: record_output, not handle_output.
+        h.ctx
+            .record_output("resume 123e4567-e89b-42d3-a456-426614174000\r\n", &h.tx)
+            .await;
+        assert!(h.ctx.codex_session_found);
+        assert_eq!(
+            STORED.lock().unwrap().as_slice(),
+            ["123e4567-e89b-42d3-a456-426614174000"]
+        );
+    }
+
+    #[tokio::test]
+    async fn noninteractive_codex_skips_startup_update_detection() {
+        let mut interactive = Harness::with_cli("codex");
+        interactive
+            .ctx
+            .record_output(UPDATE_TRANSCRIPT, &interactive.tx)
+            .await;
+        assert!(interactive.ctx.detect_codex_startup_update());
+
+        let mut exec = Harness::with_cli("codex");
+        exec.ctx.codex_startup_update_eligible = false;
+        exec.ctx.record_output(UPDATE_TRANSCRIPT, &exec.tx).await;
+        assert!(!exec.ctx.detect_codex_startup_update());
+        assert!(!exec.ctx.codex_update_prompt_seen && !exec.ctx.codex_update_started);
+    }
+
+    #[tokio::test]
+    async fn explicit_codex_update_never_restarts() {
+        // Eligibility exactly as main.rs derives it for `codex update`.
+        let mut h = Harness::with_cli("codex");
+        h.ctx.codex_startup_update_eligible =
+            !crate::is_noninteractive_codex_invocation("codex", &["update".to_string()]);
+        assert!(!h.ctx.codex_startup_update_eligible);
+        h.ctx.record_output(UPDATE_TRANSCRIPT, &h.tx).await;
+        assert!(!h.ctx.detect_codex_startup_update());
+        assert!(!h.ctx.completed_codex_startup_update());
+    }
+
+    #[test]
+    fn labelled_session_id_must_directly_follow_the_label() {
+        assert_eq!(
+            labelled_codex_session_id(
+                "codex resume --last failed; request-id: 12345678-1234-4123-8123-123456789abc"
+            ),
+            None
+        );
+        for line in [
+            "codex resume 12345678-1234-4123-8123-123456789abc",
+            "Session ID: 12345678-1234-4123-8123-123456789abc",
+            "session id: \"12345678-1234-4123-8123-123456789abc\"",
+        ] {
+            assert_eq!(
+                labelled_codex_session_id(line).as_deref(),
+                Some("12345678-1234-4123-8123-123456789abc"),
+                "{line}"
+            );
+        }
+    }
+
+    static STORED_UPDATER: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record_store_updater(_cwd: &str, id: &str) {
+        STORED_UPDATER.lock().unwrap().push(id.to_string());
+    }
+
+    #[tokio::test]
+    async fn updater_uuids_are_not_codex_sessions() {
+        let mut h = Harness::with_cli("codex");
+        h.ctx.codex_session_store = record_store_updater;
+        let transcript = "\x1b[?1049h\x1b[1mUpdate available\x1b[0m\r\n1. Update now\r\n2. Skip\r\n\x1b[?1049l\r\nUpdating Codex via `test package manager`...\r\nrequest-id: 12345678-1234-4123-8123-123456789abc\r\n\u{1f389} Update ran successfully! Please restart Codex.\r\n";
+        h.ctx.record_output(transcript, &h.tx).await;
+        assert!(!h.ctx.codex_session_found);
+        assert!(STORED_UPDATER.lock().unwrap().is_empty());
+        // The startup-update restart still triggers.
+        assert!(h.ctx.detect_codex_startup_update());
+    }
+
+    // One capture sink per test: tests run in parallel, so none may share state.
+    macro_rules! store_probe {
+        ($stored:ident, $record:ident) => {
+            static $stored: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            fn $record(_cwd: &str, id: &str) {
+                $stored.lock().unwrap().push(id.to_string());
+            }
+        };
+    }
+    store_probe!(STORED_RESUME, record_store_resume);
+    store_probe!(STORED_SPLIT, record_store_split);
+    store_probe!(STORED_LARGE, record_store_large);
+    store_probe!(STORED_REQUEST, record_store_request);
+    store_probe!(STORED_EXEC, record_store_exec);
+
+    #[tokio::test]
+    async fn a_request_uuid_before_the_label_is_not_the_session() {
+        let mut h = Harness::with_cli("codex");
+        h.ctx.codex_session_store = record_store_request;
+        h.ctx
+            .record_output(
+                "\x1b[?1049h\x1b[1mUpdate available\x1b[0m\r\n1. Update now\r\n2. Skip\r\n",
+                &h.tx,
+            )
+            .await;
+        h.ctx
+            .record_output(
+                "\x1b[?1049l\r\n12345678-1234-4123-8123-123456789abc\rcodex resume 123e4567-e89b-42d3-a456-426614174333\r\n",
+                &h.tx,
+            )
+            .await;
+        assert_eq!(
+            STORED_REQUEST.lock().unwrap().as_slice(),
+            ["123e4567-e89b-42d3-a456-426614174333"]
+        );
+    }
+
+    #[test]
+    fn picker_escapes_are_detected_between_the_heading_words() {
+        assert!(picker_drawn_with_escapes(
+            "Update \x1b[1mavailable\x1b[0m\r\n1. Update now\r\n"
+        ));
+        assert!(picker_drawn_with_escapes(
+            "\x1b[1mUpdate available\x1b[0m\r\n1. Update now\r\n"
+        ));
+        assert!(!picker_drawn_with_escapes(
+            "Update available\r\n1. Update now\r\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn inline_startup_update_picker_triggers_restart() {
+        let mut h = Harness::with_cli("codex");
+        // `--no-alt-screen`: styled picker, no \x1b[?1049h.
+        let transcript = "\x1b[1mUpdate available\x1b[0m\r\n1. Update now\r\n2. Skip\r\n\x1b[2K\r\nUpdating Codex via `test package manager`...\r\n\u{1f389} Update ran successfully! Please restart Codex.\r\n";
+        h.ctx.record_output(transcript, &h.tx).await;
+        assert!(!h.ctx.used_alt_screen);
+        assert!(h.ctx.detect_codex_startup_update());
+        // A plain echoed transcript (no escapes) is still rejected.
+        let mut plain = Harness::with_cli("codex");
+        plain
+            .ctx
+            .record_output(&strip_ansi_escapes::strip_str(transcript), &plain.tx)
+            .await;
+        assert!(!plain.ctx.detect_codex_startup_update());
+    }
+
+    #[tokio::test]
+    async fn skipped_update_still_captures_the_resume_session() {
+        let mut h = Harness::with_cli("codex");
+        h.ctx.codex_session_store = record_store_resume;
+        h.ctx
+            .record_output(
+                "\x1b[?1049h\x1b[1mUpdate available\x1b[0m\r\n1. Update now\r\n2. Skip\r\n",
+                &h.tx,
+            )
+            .await;
+        assert!(h.ctx.codex_update_prompt_seen);
+        // User skips; Codex exits with its resume hint before any session-UI string.
+        h.ctx
+            .record_output(
+                "\x1b[?1049l\r\nTo continue this session, run codex resume 123e4567-e89b-42d3-a456-426614174111\r\n",
+                &h.tx,
+            )
+            .await;
+        assert_eq!(
+            STORED_RESUME.lock().unwrap().as_slice(),
+            ["123e4567-e89b-42d3-a456-426614174111"]
+        );
+    }
+    #[tokio::test]
+    async fn skipped_update_still_captures_the_resume_session_across_split_reads() {
+        let mut h = Harness::with_cli("codex");
+        h.ctx.codex_session_store = record_store_split;
+        h.ctx
+            .record_output(
+                "\x1b[?1049h\x1b[1mUpdate available\x1b[0m\r\n1. Update now\r\n2. Skip\r\n",
+                &h.tx,
+            )
+            .await;
+        assert!(h.ctx.codex_update_prompt_seen);
+        // The hint is split between two PTY reads: label first, UUID second.
+        h.ctx
+            .record_output(
+                "\x1b[?1049l\r\nTo continue this session, run codex resume ",
+                &h.tx,
+            )
+            .await;
+        assert!(STORED_SPLIT.lock().unwrap().is_empty());
+        h.ctx
+            .record_output("123e4567-e89b-42d3-a456-426614174222\r\n", &h.tx)
+            .await;
+        assert_eq!(
+            STORED_SPLIT.lock().unwrap().as_slice(),
+            ["123e4567-e89b-42d3-a456-426614174222"]
+        );
+    }
+
+    #[tokio::test]
+    async fn noninteractive_runs_only_persist_labelled_session_ids() {
+        let mut h = Harness::with_cli("codex");
+        h.ctx.codex_startup_update_eligible = false;
+        h.ctx.codex_session_store = record_store_exec;
+        // The final (post-exit drained) plain text carries an unrelated bare UUID.
+        h.ctx
+            .record_output("result: 12345678-1234-4123-8123-123456789abc\r\n", &h.tx)
+            .await;
+        assert!(!h.ctx.codex_session_found);
+        assert!(STORED_EXEC.lock().unwrap().is_empty());
+        // Codex's own resume hint still counts.
+        h.ctx
+            .record_output(
+                "codex resume 123e4567-e89b-42d3-a456-426614174444\r\n",
+                &h.tx,
+            )
+            .await;
+        assert_eq!(
+            STORED_EXEC.lock().unwrap().as_slice(),
+            ["123e4567-e89b-42d3-a456-426614174444"]
+        );
+    }
+    #[tokio::test]
+    async fn labelled_session_id_at_the_start_of_a_large_chunk_is_captured() {
+        let mut h = Harness::with_cli("codex");
+        h.ctx.codex_session_store = record_store_large;
+        h.ctx
+            .record_output(
+                "\x1b[?1049h\x1b[1mUpdate available\x1b[0m\r\n1. Update now\r\n2. Skip\r\n",
+                &h.tx,
+            )
+            .await;
+        let chunk = format!(
+            "\x1b[?1049l\r\nsession id: 123e4567-e89b-42d3-a456-426614174333\r\n{}",
+            "x".repeat(2000)
+        );
+        h.ctx.record_output(&chunk, &h.tx).await;
+        assert_eq!(
+            STORED_LARGE.lock().unwrap().as_slice(),
+            ["123e4567-e89b-42d3-a456-426614174333"]
+        );
     }
 }

@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { signal } from "../../lab/ui/cf/device-signal";
 import { Database } from "bun:sqlite";
 import { betterAuth } from "better-auth";
 import { serializeSignedCookie } from "better-call";
@@ -6,8 +7,10 @@ import { getMigrations } from "better-auth/db/migration";
 import { authFetch, authOptions, authOrigin, type AuthEnv } from "../../lab/ui/cf/auth";
 
 const databases: Database[] = [];
+const restores: (() => void)[] = [];
 afterEach(() => {
   for (const db of databases.splice(0)) db.close();
+  for (const restore of restores.splice(0)) restore();
 });
 
 /** Exercise Better Auth's native D1 dialect against SQLite without network I/O. */
@@ -60,16 +63,29 @@ const request = (path: string, body?: unknown, origin = "https://agent-yes.com")
   );
 
 describe("Google auth backend", () => {
-  it("pins the production origin and only permits explicit local preview origins", () => {
+  it("pins production and requires an explicit flag for a workers.dev preview origin", () => {
     expect(authOrigin({})).toBe("https://agent-yes.com");
     expect(authOrigin({ BETTER_AUTH_URL: "http://localhost:8787" })).toBe("http://localhost:8787");
+    expect(
+      authOrigin({
+        BETTER_AUTH_URL: "https://agent-yes-signal-staging.synthetic.workers.dev",
+        AUTH_ALLOW_PREVIEW_ORIGIN: "1",
+      }),
+    ).toBe("https://agent-yes-signal-staging.synthetic.workers.dev");
     for (const url of [
       "https://evil.example",
       "https://s.agent-yes.com",
+      "https://agent-yes-signal-staging.synthetic.workers.dev",
       "https://agent-yes.com/auth",
       "https://user:password@agent-yes.com",
     ])
       expect(() => authOrigin({ BETTER_AUTH_URL: url })).toThrow();
+    expect(() =>
+      authOrigin({
+        BETTER_AUTH_URL: "https://evil.example",
+        AUTH_ALLOW_PREVIEW_ORIGIN: "1",
+      }),
+    ).toThrow();
   });
 
   it("uses a migration matching the installed Better Auth schema", async () => {
@@ -117,6 +133,50 @@ describe("Google auth backend", () => {
     expect(db.query("SELECT count(*) AS total FROM auth_verification").get()).toEqual({ total: 1 });
   });
 
+  it("pairs only same-origin sessions and chooses the room from the verified account", async () => {
+    const { env } = await fixture();
+    const ctx = await betterAuth(authOptions(env)).$context;
+    const rooms: string[] = [];
+    const bindings = {
+      ...env,
+      DEVICE_SIGNAL: {
+        idFromName: (id: string) => id,
+        get: (id: string) => ({
+          fetch: () => {
+            rooms.push(id);
+            return new Response("paired");
+          },
+        }),
+      },
+    } as unknown as Parameters<typeof signal>[1];
+    const pair = (cookie = "", origin = "https://agent-yes.com") =>
+      signal(
+        new Request("https://agent-yes.com/api/device-pair?account=other", {
+          headers: { Origin: origin, Upgrade: "websocket", Cookie: cookie },
+        }),
+        bindings,
+      );
+    expect((await pair()).status).toBe(401);
+    for (const label of ["first", "second"]) {
+      const user = await ctx.internalAdapter.createUser(
+        { name: label, email: label + "@example.com", emailVerified: true },
+        { method: "oauth", oauth: { providerId: "google" } },
+      );
+      const session = await ctx.internalAdapter.createSession(user.id);
+      const cookie = (
+        await serializeSignedCookie(
+          ctx.authCookies.sessionToken.name,
+          session.token,
+          env.BETTER_AUTH_SECRET!,
+        )
+      ).split(";")[0]!;
+      expect((await pair(cookie, "https://other.example")).status).toBe(403);
+      expect((await pair(cookie)).status).toBe(200);
+      expect(rooms.at(-1)).toBe(user.id);
+    }
+    expect(new Set(rooms).size).toBe(2);
+  });
+
   it("reads a signed persistent session and revokes it on sign-out", async () => {
     const { env, db } = await fixture();
     const auth = betterAuth(authOptions(env));
@@ -162,6 +222,129 @@ describe("Google auth backend", () => {
       ).status,
     ).toBe(403);
     expect(db.query("SELECT count(*) AS total FROM auth_verification").get()).toEqual({ total: 0 });
+  });
+
+  it("never persists Google tokens on sign-up, linking, or a repeat sign-in", async () => {
+    const { env, db } = await fixture();
+    const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+    const idToken = (sub: string, email: string) =>
+      [
+        b64({ alg: "RS256", typ: "JWT" }),
+        b64({
+          iss: "https://accounts.google.com",
+          aud: env.GOOGLE_CLIENT_ID,
+          sub,
+          email,
+          email_verified: true,
+          name: "Synthetic User",
+          iat: Math.floor(Date.now() / 1000),
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        }),
+        "synthetic-signature",
+      ].join(".");
+    let identity = { sub: "1111", email: "alice@example.com" };
+    const realFetch = globalThis.fetch;
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith("https://oauth2.googleapis.com/token"))
+        return Response.json({
+          access_token: "synthetic-access-token",
+          refresh_token: "synthetic-refresh-token",
+          id_token: idToken(identity.sub, identity.email),
+          expires_in: 3599,
+          token_type: "Bearer",
+          scope: "openid email profile",
+        });
+      return realFetch(input, init);
+    }) as typeof fetch);
+    restores.push(() => fetchSpy.mockRestore());
+
+    const signIn = async () => {
+      const start = await authFetch(
+        request("sign-in/social", { provider: "google", callbackURL: "/w/" }),
+        env,
+      );
+      expect(start.status).toBe(200);
+      const state = new URL(((await start.json()) as { url: string }).url).searchParams.get(
+        "state",
+      )!;
+      const cookie = (start.headers.getSetCookie?.() ?? [start.headers.get("Set-Cookie") || ""])
+        .map((c) => c.split(";")[0])
+        .join("; ");
+      const callback = request(`callback/google?code=synthetic-code&state=${state}`);
+      callback.headers.set("Cookie", cookie);
+      const response = await authFetch(callback, env);
+      expect(response.status).toBe(302);
+      expect(new URL(response.headers.get("Location")!, "https://agent-yes.com").pathname).toBe(
+        "/w/",
+      );
+    };
+    const accounts = () =>
+      db
+        .query(
+          `SELECT accountId, providerId, scope, accessToken, refreshToken, idToken,
+             accessTokenExpiresAt, refreshTokenExpiresAt FROM auth_account ORDER BY accountId`,
+        )
+        .all();
+    const stored = (accountId: string) => ({
+      accountId,
+      providerId: "google",
+      scope: "openid,email,profile",
+      accessToken: null,
+      refreshToken: null,
+      idToken: null,
+      accessTokenExpiresAt: null,
+      refreshTokenExpiresAt: null,
+    });
+
+    await signIn(); // sign-up creates the user and the account
+    expect(accounts()).toEqual([stored("1111")]);
+
+    // A legacy row that still carries tokens is cleared by the next sign-in.
+    db.exec(
+      "UPDATE auth_account SET accessToken = 'legacy', idToken = 'legacy', accessTokenExpiresAt = 0",
+    );
+    await signIn(); // repeat sign-in updates the existing account row
+    expect(accounts()).toEqual([stored("1111")]);
+
+    identity = { sub: "2222", email: "alice@example.com" };
+    await signIn(); // a second Google identity with the same email links to the user
+    expect(accounts()).toEqual([stored("1111"), stored("2222")]);
+    expect(db.query("SELECT count(*) AS total FROM auth_user").get()).toEqual({ total: 1 });
+    expect(db.query("SELECT count(*) AS total FROM auth_session").get()).toEqual({ total: 3 });
+  });
+
+  it("clears stored provider tokens with the 0004 migration", async () => {
+    const { db } = await fixture();
+    db.exec(`INSERT INTO auth_user VALUES ('u1', 'Alice', 'alice@example.com', 1, NULL, 0, 0);
+      INSERT INTO auth_account VALUES ('a1', '1111', 'google', 'u1', 'access', 'refresh', 'id',
+        0, 0, 'openid email profile', NULL, 0, 0);`);
+    db.exec(
+      await Bun.file(
+        new URL("../../lab/ui/cf/migrations/0004_clear_oauth_tokens.sql", import.meta.url),
+      ).text(),
+    );
+    expect(
+      db
+        .query(
+          `SELECT accountId, scope, accessToken, refreshToken, idToken, accessTokenExpiresAt,
+             refreshTokenExpiresAt FROM auth_account`,
+        )
+        .all(),
+    ).toEqual([
+      {
+        accountId: "1111",
+        scope: "openid email profile",
+        accessToken: null,
+        refreshToken: null,
+        idToken: null,
+        accessTokenExpiresAt: null,
+        refreshTokenExpiresAt: null,
+      },
+    ]);
   });
 
   it("returns an invalid OAuth callback to the auth page without calling Google", async () => {

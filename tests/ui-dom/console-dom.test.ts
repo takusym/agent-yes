@@ -80,6 +80,105 @@ describe("console DOM behaviour", () => {
     close?.();
   });
 
+  it("never probes local APIs on the public console even with a saved local token", async () => {
+    for (const origin of ["https://agent-yes.com", "https://beta.agent-yes.com"]) {
+      const ctx = await browser.newContext();
+      try {
+        const calls: string[] = [];
+        await ctx.route(`${origin}/**`, async (route) => {
+          const pathname = new URL(route.request().url()).pathname;
+          if (pathname.includes("/api/")) calls.push(pathname);
+          const response = await route.fetch({ url: url + pathname.replace(/^\/w\//, "/") });
+          await route.fulfill({ response });
+        });
+        await ctx.addInitScript(() =>
+          localStorage.setItem("ay.localToken", "synthetic-stale-token"),
+        );
+        const page = await ctx.newPage();
+        await page.goto(`${origin}/w/`);
+        await page.waitForFunction(
+          () => document.querySelector("#conn")?.textContent !== "● local",
+          null,
+          { timeout: 5000 },
+        );
+        expect(calls).toEqual([]);
+      } finally {
+        await ctx.close();
+      }
+    }
+  });
+
+  it("offers hosted TURN sign-in only after Settings opens and the Worker says configured", async () => {
+    const origin = "https://agent-yes.com";
+    for (const configured of [false, true]) {
+      const ctx = await browser.newContext();
+      try {
+        const calls: string[] = [];
+        await ctx.route(`${origin}/**`, async (route) => {
+          const pathname = new URL(route.request().url()).pathname;
+          if (pathname.includes("/api/")) calls.push(pathname);
+          if (pathname === "/api/turn/status")
+            return route.fulfill({ json: { configured, signedIn: false } });
+          const response = await route.fetch({ url: url + pathname.replace(/^\/w\//, "/") });
+          await route.fulfill({ response });
+        });
+        const page = await ctx.newPage();
+        await page.goto(`${origin}/w/`);
+        await page.waitForSelector("#viewmenubtn");
+        expect(calls).toEqual([]);
+        expect(await page.locator("#turnsignin").isHidden()).toBe(true);
+        await page.click("#viewmenubtn");
+        await expect.poll(() => calls.includes("/api/turn/status"), { timeout: 5000 }).toBe(true);
+        if (configured) {
+          const item = page.locator("#turnsignin");
+          await item.waitFor({ state: "visible" });
+          expect(await item.textContent()).toContain("Sign in to use the TURN relay");
+          expect(await item.getAttribute("href")).toBe("/auth/?returnTo=%2Fw%2F");
+        } else {
+          await page.waitForTimeout(200);
+          expect(await page.locator("#turnsignin").isHidden()).toBe(true);
+        }
+      } finally {
+        await ctx.close();
+      }
+    }
+  });
+
+  it("reveals a deep-linked row once and keeps the list scrollable afterward", async () => {
+    const fleet = Array.from({ length: 55 }, (_, i) => ({
+      pid: 2000 + i,
+      cli: "codex",
+      status: "active",
+      title: "Session " + i,
+    }));
+    const fixture = await startServer(fleet);
+    try {
+      const { ctx, page } = await openConsole(browser, fixture.url + "?pid=2054");
+      try {
+        const row = page.locator('#list .sel[data-key="local#2054"]');
+        await row.waitFor();
+        const visible = () =>
+          row.evaluate((el) => {
+            const list = el.closest("#list")!.getBoundingClientRect();
+            const rect = el.getBoundingClientRect();
+            // scrollTop is rounded to a CSS pixel while row bounds are fractional.
+            return rect.top >= list.top - 1 && rect.bottom <= list.bottom + 1;
+          });
+        await expect.poll(visible, { timeout: 5000 }).toBe(true);
+        await page.locator("#list").evaluate((el) => {
+          el.scrollTop = 0;
+        });
+        expect(await visible()).toBe(false);
+        await page.click("#open-search");
+        expect(await page.locator("#omni-input").isVisible()).toBe(true);
+      } finally {
+        await ctx.close();
+      }
+    } finally {
+      fixture.close();
+    }
+  });
+
   it("renders one compact row per agent; identity readable in full, default claude omitted", async () => {
     const { ctx, page } = await openConsole(browser, url);
     try {
